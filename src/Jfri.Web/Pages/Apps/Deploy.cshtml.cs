@@ -29,7 +29,7 @@ public sealed class DeployModel(JfriDb db, AppService apps, Vault vault, Deploym
 	public async Task<IActionResult> OnGetAsync(int id, string? provider, string? size, CancellationToken ct) =>
 		await LoadAsync(id, provider, size, ct) ? Page() : NotFound();
 
-	public async Task<IActionResult> OnPostAsync(int id, string? mode, int? serverId, string? provider, string? size, string? region, int? connectionId, string? token, bool backups, CancellationToken ct)
+	public async Task<IActionResult> OnPostAsync(int id, string? mode, int? serverId, string? provider, string? size, string? region, int? connectionId, string? token, CancellationToken ct)
 	{
 		if (!await LoadAsync(id, provider, size, ct))
 		{
@@ -108,7 +108,7 @@ public sealed class DeployModel(JfriDb db, AppService apps, Vault vault, Deploym
 			Error = $"Add a {Provider.Name} API token.";
 			return Page();
 		}
-		var deployment = await scheduler.QueueAsync(app, null, new NewServerSpec(Provider.Id, connection.Id, region!, size!, backups, Plan.Nodes), "manual", ct);
+		var deployment = await scheduler.QueueAsync(app, null, new NewServerSpec(Provider.Id, connection.Id, region!, size!, Plan.Backups.ProviderBackups, Plan.Nodes), "manual", ct);
 		return Redirect($"/deployments/{deployment.Id}");
 	}
 

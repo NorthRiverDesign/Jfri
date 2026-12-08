@@ -47,6 +47,12 @@ public sealed class AppService(JfriDb db, Vault vault, JfriPaths paths, PricingC
 			await db.SaveChangesAsync(ct);
 			return (null, error);
 		}
+		// Start on the cheapest level that protects what the app keeps; the slider on its page moves it.
+		if (Profile(app) is { IsDeployable: true } profile)
+		{
+			app.OptionsJson = JsonSerializer.Serialize(Tiers.With(Options(app), Tiers.Recommend(profile).Tier), Json);
+			await db.SaveChangesAsync(ct);
+		}
 		return (app, null);
 	}
 
@@ -83,15 +89,17 @@ public sealed class AppService(JfriDb db, Vault vault, JfriPaths paths, PricingC
 		return profile.IsDeployable ? Planner.Plan(profile, Options(app), app.Name) : null;
 	}
 
-	public async Task<List<CostQuote>> EstimateAsync(DeploymentPlan plan, CancellationToken ct)
+	public async Task<List<CostQuote>> EstimateAsync(DeploymentPlan plan, CancellationToken ct) => CostEstimator.Estimate(plan, await PricesAsync(ct));
+
+	/// <summary>Every provider's prices: live where possible (cached), else the dated catalog.</summary>
+	public async Task<IReadOnlyList<ProviderPricing>> PricesAsync(CancellationToken ct)
 	{
 		var tokens = new Dictionary<string, string>();
-		foreach (var connection in await db.Connections.AsNoTracking().ToListAsync(ct))
+		foreach (var connection in await db.Connections.AsNoTracking().Where(c => c.Provider != GitHubClient.ConnectionId).ToListAsync(ct))
 		{
 			tokens.TryAdd(connection.Provider, vault.Unprotect(connection.EncryptedToken));
 		}
-		var prices = await pricing.GetAllAsync(tokens, ct);
-		return CostEstimator.Estimate(plan, prices);
+		return await pricing.GetAllAsync(tokens, ct);
 	}
 
 	public async Task<ProviderPricing> PricingAsync(ProviderInfo provider, CancellationToken ct)

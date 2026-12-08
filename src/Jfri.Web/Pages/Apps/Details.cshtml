@@ -83,6 +83,62 @@ else
 
 @if (plan is not null)
 {
+	<section class="card" id="level">
+		<h2>How much infrastructure?</h2>
+		<p class="small muted">Slide from the cheapest setup to one that survives losing a server. Prices are the cheapest provider for this app, per month, before tax.</p>
+		<form method="post" asp-page-handler="Tier" class="tier-form">
+			<input id="tier" class="tier-slider" type="range" name="Tier" min="0" max="@(Model.Tiers.Count - 1)" step="1" value="@((int)Model.CurrentTier)"
+				aria-label="Infrastructure level" aria-valuetext="@Model.Tiers[(int)Model.CurrentTier].Name" data-current="@((int)Model.CurrentTier)" />
+			<div class="tier-marks" aria-hidden="true">
+				@foreach (var choice in Model.Tiers)
+				{
+					<span data-tier="@((int)choice.Tier)" class="@(choice.Tier == Model.CurrentTier ? "current" : "")">@choice.Name</span>
+				}
+			</div>
+			@foreach (var choice in Model.Tiers)
+			{
+				<div class="tier-panel" data-tier="@((int)choice.Tier)" data-name="@choice.Name" data-blocked="@((choice.Unavailable ?? choice.Blocked) is null ? "" : "true")" hidden="@(choice.Tier != Model.CurrentTier)">
+					<header>
+						<h3><span>@choice.Name</span>
+							@if (choice.Tier == Model.RecommendedTier)
+							{
+								<span class="badge recommended">recommended</span>
+							}
+							@if (choice.Tier == Model.CurrentTier)
+							{
+								<span class="badge">@(Model.Server is null ? "planned" : "current")</span>
+							}
+						</h3>
+						<span class="price">
+							@if (choice.SharedServer is not null)
+							{
+								<span>@Money(0, "USD")<small> extra on @choice.SharedServer.Name</small></span>
+							}
+							else if (choice.Cheapest is { } cheapest)
+							{
+								<span>@Money(cheapest.Total, cheapest.Currency)<small>/mo at @cheapest.Provider.Name</small></span>
+							}
+						</span>
+					</header>
+					<p class="small">@choice.Description</p>
+					@if (choice.Tier == Model.RecommendedTier)
+					{
+						<p class="small"><strong>Recommended for @Model.App.Name:</strong> @Model.RecommendedReason</p>
+					}
+					else if (choice.Tier > Model.RecommendedTier && choice.Unavailable is null)
+					{
+						<p class="small muted">@Jfri.Core.Planning.Tiers.WorthIt(choice.Tier)</p>
+					}
+					@if ((choice.Unavailable ?? choice.Blocked) is { } why)
+					{
+						<p class="small warning">@why</p>
+					}
+				</div>
+			}
+			<button type="submit" class="primary" data-label="@(Model.Server is null ? "Use" : "Switch to")">@(Model.Server is null ? "Use" : "Switch to") @Model.Tiers[(int)Model.CurrentTier].Name</button>
+		</form>
+	</section>
+
 	<section class="card">
 		<h2>What Jfri will set up</h2>
 		<ul class="decisions">
@@ -106,20 +162,9 @@ else
 		<details>
 			<summary>Adjust the plan</summary>
 			<form method="post" asp-page-handler="Options" class="options">
-				<fieldset>
-					<legend>Runtime</legend>
-					<label class="choice"><input type="radio" name="Runtime" value="Kubernetes" checked="@(options.Runtime == RuntimeKind.Kubernetes)" /> Kubernetes (k3s): rolling deploys, self-healing</label>
-					<label class="choice"><input type="radio" name="Runtime" value="Compose" checked="@(options.Runtime == RuntimeKind.Compose)" /> Docker Compose: lighter, fits smaller servers</label>
-				</fieldset>
-				<fieldset>
-					<legend>Servers</legend>
-					<label class="choice"><input type="radio" name="Nodes" value="1" checked="@(options.Nodes <= 1)" /> <span>One server: replicas survive crashes and deploys</span></label>
-					<label class="choice"><input type="radio" name="Nodes" value="@DeploymentPlan.ClusterNodes" checked="@(options.Nodes > 1)" /> <span>@DeploymentPlan.ClusterNodes servers behind a load balancer: keeps running if a server fails (Kubernetes, DigitalOcean or Hetzner Cloud; beta)</span></label>
-				</fieldset>
 				<label>Domain <small>(optional; point its DNS A record at the server)</small> <input name="Domain" value="@options.Domain" placeholder="app.example.com" /></label>
 				<label>Let's Encrypt e-mail <small>(optional)</small> <input name="AcmeEmail" type="email" value="@options.AcmeEmail" /></label>
 				<label>Database disk (GB) <input name="DatabaseStorageGb" type="number" min="1" max="500" value="@options.DatabaseStorageGb" /></label>
-				<label class="choice"><input type="checkbox" name="ProviderBackups" value="true" checked="@options.ProviderBackups" /> Provider whole-server backups</label>
 				<label>Extra environment <small>(KEY=value per line, not secret)</small><textarea name="ExtraEnvironment" rows="3">@string.Join("\n", options.ExtraEnvironment.Select(kv => $"{kv.Key}={kv.Value}"))</textarea></label>
 				<button type="submit">Save plan</button>
 			</form>
@@ -286,4 +331,8 @@ else
 		"USD" => $"${amount:0.00}",
 		_ => $"{amount:0.00} {currency}",
 	};
+}
+
+@section Scripts {
+	<script src="~/js/tier.js" asp-append-version="true"></script>
 }

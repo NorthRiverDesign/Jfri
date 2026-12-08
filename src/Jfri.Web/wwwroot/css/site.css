@@ -91,6 +91,7 @@ button.primary, .button.primary { background: var(--accent); border-color: var(-
 button.danger { color: var(--bad); border-color: var(--bad); }
 button.link { background: none; border: none; padding: 0; color: var(--accent); font-weight: 400; }
 button.link.danger { color: var(--bad); }
+button:disabled { opacity: .45; cursor: default; }
 
 details > summary { cursor: pointer; color: var(--accent); margin: .25rem 0; }
 details.evidence > summary { color: var(--fg); }
@@ -149,3 +150,18 @@ form.card > h2, form.card > p { margin: 0; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .steps li.active::before { animation: none; } }
 .quote.suggested { border-color: var(--accent); }
+
+/* Infrastructure slider: four levels from lowest cost to high availability. */
+.tier-form { display: grid; gap: .75rem; }
+.tier-slider { width: 100%; margin: .25rem 0 0; padding: 0; border: 0; background: none; accent-color: var(--accent); min-height: 2rem; cursor: pointer; }
+.tier-marks { display: grid; grid-template-columns: repeat(4, 1fr); gap: .25rem; font-size: .78rem; color: var(--muted); line-height: 1.2; }
+.tier-marks span { cursor: pointer; text-align: center; }
+.tier-marks span:first-child { text-align: left; }
+.tier-marks span:last-child { text-align: right; }
+.tier-marks span.selected { color: var(--fg); font-weight: 600; }
+.tier-panel { border: 1px solid var(--line); border-radius: var(--radius); padding: .75rem; }
+.tier-panel header { display: flex; justify-content: space-between; align-items: baseline; gap: .5rem; flex-wrap: wrap; }
+.tier-panel h3 { margin: 0; display: flex; gap: .4rem; align-items: center; flex-wrap: wrap; }
+.tier-panel .price { font-size: 1.2rem; font-weight: 700; white-space: nowrap; }
+.tier-panel .price small { font-size: .78rem; font-weight: 400; color: var(--muted); }
+.badge.recommended { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); }

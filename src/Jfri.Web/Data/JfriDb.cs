@@ -83,6 +83,8 @@ public sealed class Server
 	public string? LoadBalancerIp { get; set; }
 	/// <summary>The k3s join token of a cluster (on its first server), encrypted.</summary>
 	public string? EncryptedClusterToken { get; set; }
+	/// <summary>Whether the provider's whole-server backups are on (null: unknown, or a server the user brought).</summary>
+	public bool? ProviderBackups { get; set; }
 	/// <summary>The address apps on this server are reached at: a cluster's load balancer, else the server.</summary>
 	public string PublicAddress => LoadBalancerIp ?? Host;
 	public DateTime CreatedAt { get; set; } = DateTime.UtcNow;

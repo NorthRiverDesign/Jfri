@@ -160,7 +160,7 @@ public static partial class Planner
 		}
 		if (services.Any(s => s.IsDatabase) && !options.ProviderBackups)
 		{
-			warnings.Add("Database dumps stay on the same server. Turn on provider backups, or copy /var/lib/jfri/backups off the machine.");
+			warnings.Add("Database dumps stay on the same server. Move the slider to \"Backed up\" or higher for off-machine copies, or copy /var/lib/jfri/backups off the machine yourself.");
 		}
 
 		if (app.Stack == Stack.Php && app.Framework == "Laravel")
@@ -172,6 +172,12 @@ public static partial class Planner
 			decisions.Add(nodes > 1
 				? "Address: <app>.<load-balancer-ip>.sslip.io until you point a domain at the load balancer, so HTTPS works from the first deploy."
 				: "Address: <app>.<server-ip>.sslip.io until you point a domain at the server, so HTTPS works from the first deploy.");
+		}
+
+		var resources = Estimate(options.Runtime, nodes, processes, services, volumes);
+		if (options.Runtime == RuntimeKind.Compose)
+		{
+			decisions.Add($"Server: the smallest one that runs the app at rest ({resources.MemoryMb / 1024.0:0.#} GB RAM), with swap for spikes and builds. Move the slider up for headroom.");
 		}
 
 		var plan = new DeploymentPlan
@@ -192,7 +198,7 @@ public static partial class Planner
 			Domain = string.IsNullOrWhiteSpace(options.Domain) ? null : options.Domain.Trim().ToLowerInvariant(),
 			AcmeEmail = string.IsNullOrWhiteSpace(options.AcmeEmail) ? null : options.AcmeEmail.Trim(),
 			Backups = backups,
-			Resources = Estimate(options.Runtime, nodes, processes, services, volumes),
+			Resources = resources,
 			Nodes = nodes,
 			Decisions = decisions,
 			Warnings = warnings,
@@ -292,10 +298,15 @@ public static partial class Planner
 		var burstMb = processes.Sum(p => p.Resources.MemoryRequest * ((p.MaxReplicas ?? p.Replicas) - p.Replicas));
 		var typicalMb = (workloads.Sum(w => (w.Resources.MemoryRequest + w.Resources.MemoryLimit) / 2 * w.Replicas) + burstMb) / share;
 		var minimumMb = (workloads.Sum(w => w.Resources.MemoryRequest * w.Replicas) + burstMb) / share + platformMb + osMb;
-		var memory = Math.Max(typicalMb + platformMb + osMb, runtime == RuntimeKind.Kubernetes ? (nodes > 1 ? 4096 : 2048) : 1024);
+		// Compose is the economy setup: sized for what the app uses at rest (swap covers spikes and builds),
+		// so it lands on the smallest server that runs it. Kubernetes gets headroom for typical load.
+		var memory = runtime == RuntimeKind.Compose
+			? Math.Max(minimumMb, 1024)
+			: Math.Max(typicalMb + platformMb + osMb, nodes > 1 ? 4096 : 2048);
 		var cpu = Math.Max(runtime == RuntimeKind.Kubernetes ? 2 : 1, Math.Ceiling(workloads.Sum(w => w.Resources.CpuRequest * w.Replicas) / 1000.0 * 2 / share));
-		var disk = 25 // OS, container runtime, a few image revisions
-			+ services.Sum(s => s.StorageGb) * 2 // data plus on-server backups
+		var disk = (runtime == RuntimeKind.Compose ? 20 : 25) // OS, container runtime (and k3s), a few image revisions
+			+ services.Where(s => s.IsDatabase).Sum(s => s.StorageGb) * 2 // data plus on-server backups
+			+ services.Where(s => !s.IsDatabase).Sum(s => s.StorageGb) // caches aren't backed up
 			+ volumes.Sum(v => v.SizeGb);
 		return new ResourceEstimate(cpu, memory, disk, minimumMb);
 	}

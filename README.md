@@ -18,8 +18,9 @@ production-grade answers are well established too. Jfri connects the two.
    scheduler, migrations, health check, persistent directories and settings. Every finding
    carries its evidence and a confidence. An existing `Dockerfile` always wins over inference.
    When Jfri can't recognise an app, it says what it saw instead of guessing.
-2. **Plan** a production deployment you can review and adjust: runtime, domain, database disk,
-   backups, extra environment and **secret settings** (API keys and the like; Jfri suggests the
+2. **Plan** a production deployment you can review and adjust: **how much infrastructure** (a
+   slider from one small server to three behind a load balancer), domain, database disk,
+   extra environment and **secret settings** (API keys and the like; Jfri suggests the
    ones your app reads but nobody set).
 3. **Estimate** the monthly cost on Hetzner Cloud, DigitalOcean, Vultr and Akamai (Linode).
    Vultr and Linode prices are live from their public APIs. Hetzner and DigitalOcean are live
@@ -51,6 +52,31 @@ production-grade answers are well established too. Jfri connects the two.
 
 Databases: PostgreSQL, MySQL, MariaDB, MongoDB, SQL Server, SQLite. Caches: Redis (run as Valkey).
 
+### Levels: from one small server to high availability
+
+A slider on each app's page picks how much infrastructure it runs on. Jfri shows the cheapest
+monthly price at each level for that app and recommends one:
+- off-machine backups for apps that keep data;
+- the smallest setup for apps that don't;
+- a higher level whenever it costs no more (a Kubernetes server Jfri already runs can take the
+  app for nothing extra).
+
+New apps start at the recommended level.
+
+- **Lowest cost**: one small server running Docker Compose, sized for what the app uses at rest
+  (swap covers spikes and builds). About $5/month for a static site, $10 for Laravel with MySQL
+  and Valkey (Dec 2026 prices).
+- **Backed up**: the same, plus the provider's whole-server backups (about 20% more).
+- **Resilient**: one server running Kubernetes, with replicas, rolling deploys, autoscaling and
+  self-healing. Other apps can share it.
+- **High availability** (beta): three servers behind the provider's load balancer.
+
+A deployed app moves between Lowest cost and Backed up in place: the next deploy turns the
+provider's backups on. Moving back down leaves them on, and billed: switching them off at the
+provider deletes the existing copies, so Jfri leaves that to you. Other moves need a new setup, and Jfri doesn't carry data between
+setups yet. It asks you to take the app down first, which deletes its database (the nightly dumps
+are kept).
+
 ### What "production-grade" means here
 
 - Multi-stage images on official runtime images, matching the version the repo asks for,
@@ -67,13 +93,13 @@ Databases: PostgreSQL, MySQL, MariaDB, MongoDB, SQL Server, SQLite. Caches: Redi
   `<app>.<ip>.sslip.io` until you point a domain at the server.
 - **Servers are hardened**: a firewall allowing only 22/80/443, unattended security upgrades,
   fail2ban, swap on small machines and rotated container logs.
-- **Kubernetes** (single-node k3s, the default): two load-balanced web replicas that autoscale
+- **Kubernetes** (single-node k3s, the Resilient level): two load-balanced web replicas that autoscale
   on CPU (up to four), rolling updates with connection draining, probes, resource limits,
   a disruption budget, Pod Security admission, default-deny network policies.
   Several apps can share a server. It is still one server: replicas survive crashes and deploys,
   not the loss of the machine (provider backups cover that).
-- **Three servers behind a load balancer** (beta, DigitalOcean and Hetzner Cloud; pick "3 servers"
-  under "Adjust the plan"), so the app survives losing a server:
+- **Three servers behind a load balancer** (beta, DigitalOcean and Hetzner Cloud; the High
+  availability level), so the app survives losing a server:
   - Jfri buys three servers and the provider's load balancer (TCP 80/443, health-checked).
   - Every server runs the k3s control plane (embedded etcd), Traefik and app replicas spread one
     per server.
@@ -84,8 +110,8 @@ Databases: PostgreSQL, MySQL, MariaDB, MongoDB, SQL Server, SQLite. Caches: Redi
   - Images are built once and shared by k3s' embedded registry mirror.
   - Each server is sized to carry the app while another is down.
   - SQLite apps stay on one server.
-- **Docker Compose** is the lighter alternative for small servers, one app per server (its Caddy
-  owns ports 80 and 443).
+- **Docker Compose** (the Lowest cost and Backed up levels) is the lighter setup for small
+  servers, one app per server (its Caddy owns ports 80 and 443).
 
 ## Run it
 
@@ -117,9 +143,12 @@ like a password store.
 
 ```sh
 dotnet run --project src/Jfri.Cli -- analyze  ../my-app
-dotnet run --project src/Jfri.Cli -- plan     ../my-app --runtime compose --out ./jfri-out
+dotnet run --project src/Jfri.Cli -- plan     ../my-app --tier lowest --out ./jfri-out
 dotnet run --project src/Jfri.Cli -- estimate ../my-app
 ```
+
+`--tier` takes `lowest`, `backed-up`, `resilient` (the default) or `ha`. `estimate` also lists the
+cheapest price at each level and the one Jfri recommends.
 
 `plan --out` writes the Dockerfile, Kubernetes or Compose files and CI workflow, with secret
 placeholders, so you can commit or run them without Jfri.
@@ -184,17 +213,20 @@ Jfri is an experiment.
   - **Rollback and take-down scripts:** checked with `bash -n` and against fake `k3s`/`docker`
     commands only.
   - **Autoscaling and connection draining:** the manifests pass schema validation but haven't
-    run on a cluster yet.
+    run on a cluster yet. They need k3s' bundled metrics-server and Kubernetes 1.30 or later
+    (`preStop.sleep`), so a server that already runs an older k3s needs upgrading first.
+  - **Turning provider backups on for an existing server:** the endpoints come from the providers' API specs
+    (Hetzner, DigitalOcean, Linode) and docs (Vultr), and are tested against fakes only.
   - **Three-server clusters:** the manifests and add-ons pass schema validation (in CI too),
     the bootstrap scripts pass `bash -n`, and provisioning, the load balancer calls (DigitalOcean,
     Hetzner) and the engine's cluster steps are tested against fakes. No cluster has been built on
     a real account yet. In particular, sharing images through k3s' embedded registry mirror and
     Longhorn's failover timing haven't been observed.
-    They need k3s' bundled metrics-server and Kubernetes 1.30 or later (`preStop.sleep`), so a
-    server that already runs an older k3s needs upgrading first.
 
 Ideas for later:
 
+- moving a deployed app to another level with its data (dump, new setup, restore)
+- several Lowest cost apps sharing one small server behind a shared proxy
 - clusters on Vultr and Linode, and keeping the client's IP through the load balancer (proxy protocol)
 - managed databases (DigitalOcean, etc.)
 - off-server backups to S3-compatible storage

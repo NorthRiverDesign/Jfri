@@ -104,7 +104,7 @@ else
 				</label>
 				<p class="small muted">Create one at @Model.Provider.TokenHelpUrl</p>
 			}
-			<label class="choice"><input type="checkbox" name="Backups" value="true" checked="@Model.Plan.Backups.ProviderBackups" /> Turn on @Model.Provider.Name backups</label>
+			<p class="small">Level: <strong>@Tiers.Name(Tiers.Of(Model.Plan))</strong>@(Model.Plan.Backups.ProviderBackups ? $", with {Model.Provider.Name} backups" : ", without provider backups"). <a href="/apps/@Model.App.Id#level">Change it</a></p>
 			@if (Model.Plan.IsCluster)
 			{
 				<p class="small">Jfri creates @Model.Plan.Nodes Ubuntu 24.04 servers of this size and a @Model.Provider.Name load balancer in front of them, hardens every server, forms a Kubernetes cluster that keeps running when one server fails (control plane, app replicas and replicated storage on each), builds your app and serves it over HTTPS. Everything is billed to your @Model.Provider.Name account. Clusters are beta: watch the first deploy.</p>

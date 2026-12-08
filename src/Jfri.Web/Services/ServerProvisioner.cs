@@ -3,6 +3,7 @@ using Jfri.Core.Execution;
 using Jfri.Core.Planning;
 using Jfri.Core.Providers;
 using Jfri.Web.Data;
+using Microsoft.EntityFrameworkCore;
 
 namespace Jfri.Web.Services;
 
@@ -67,6 +68,8 @@ public static class ServerProvisioner
 				throw;
 			}
 			server.ProviderServerId = created.Id;
+			// A warning means an optional step after creation (turning on backups) failed.
+			server.ProviderBackups = spec.Backups && created.Warning is null;
 			await db.SaveChangesAsync(ct);
 			if (created.Warning is not null)
 			{
@@ -123,5 +126,59 @@ public static class ServerProvisioner
 		await db.SaveChangesAsync(ct);
 		log(nodes > 1 ? $"Servers are up at {string.Join(", ", servers.Select(s => s.Host))}" : $"Server is up at {primary.Host}");
 		return primary;
+	}
+
+	/// <summary>
+	/// Turns on the provider's whole-server backups for the servers an app runs on when its level has
+	/// them. Never turns them off: at Hetzner and Linode that deletes every existing backup at once, so a
+	/// lower level leaves them on and the log says how to stop paying for them. Failures are warnings:
+	/// the app still deploys, and the log says to change it in the provider's console.
+	/// </summary>
+	public static async Task SyncBackupsAsync(JfriDb db, Vault vault, IEnumerable<IServerProvider> providers, Server primary, App app, bool want, Action<string> log, CancellationToken ct)
+	{
+		if (primary.ProviderServerId is null || primary.ConnectionId is null || providers.FirstOrDefault(p => p.Info.Id == primary.Provider) is not { } provider)
+		{
+			if (want)
+			{
+				log($"Note: {primary.Name} isn't a server Jfri created, so there are no provider backups to turn on. Copy /var/lib/jfri/backups off the machine yourself.");
+			}
+			return;
+		}
+		var servers = new List<Server> { primary };
+		servers.AddRange(await db.Servers.Where(s => s.PrimaryServerId == primary.Id).OrderBy(s => s.Id).ToListAsync(ct));
+		if (!want)
+		{
+			if (servers.Any(s => s.ProviderBackups == true))
+			{
+				log($"Note: {provider.Info.Name} backups stay on for {primary.Name} (and are still billed). Jfri never turns them off, because that deletes the existing copies; do it in the {provider.Info.Name} console if you're sure.");
+			}
+			return;
+		}
+		var pending = servers.Where(s => s.ProviderServerId is not null && s.ProviderBackups != true).ToList();
+		if (pending.Count == 0)
+		{
+			return;
+		}
+		var connection = await db.Connections.AsNoTracking().FirstOrDefaultAsync(c => c.Id == primary.ConnectionId, ct);
+		if (connection is null)
+		{
+			log($"Warning: Jfri no longer has a {provider.Info.Name} token, so it couldn't turn on backups. Turn them on in the {provider.Info.Name} console.");
+			return;
+		}
+		var token = vault.Unprotect(connection.EncryptedToken);
+		foreach (var server in pending)
+		{
+			try
+			{
+				await provider.EnableBackupsAsync(token, server.ProviderServerId!, ct);
+				server.ProviderBackups = true;
+				await db.SaveChangesAsync(ct);
+				log($"Turned on {provider.Info.Name} backups for {server.Name}");
+			}
+			catch (Exception ex) when (ex is ProviderApiException or HttpRequestException)
+			{
+				log($"Warning: couldn't turn on {provider.Info.Name} backups for {server.Name} ({ex.Message}). Turn them on in the {provider.Info.Name} console.");
+			}
+		}
 	}
 }

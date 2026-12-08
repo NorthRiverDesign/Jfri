@@ -22,6 +22,11 @@ public interface IServerProvider
 	Task<ProvisionedServer> CreateAsync(string token, CreateServerRequest request, CancellationToken ct);
 	Task<ProvisionedServer> GetAsync(string token, string id, CancellationToken ct);
 	Task DeleteAsync(string token, string id, CancellationToken ct);
+	/// <summary>
+	/// Turns on the provider's whole-server backups for an existing server. There's deliberately no
+	/// "off": at Hetzner and Linode that deletes every existing backup immediately.
+	/// </summary>
+	Task EnableBackupsAsync(string token, string id, CancellationToken ct);
 }
 
 /// <summary>A provider load balancer: <see cref="Ipv4"/> is null until assigned.</summary>
@@ -47,6 +52,7 @@ public abstract class JsonProviderBase(HttpClient http) : IServerProvider
 	public abstract Task<ProvisionedServer> CreateAsync(string token, CreateServerRequest request, CancellationToken ct);
 	public abstract Task<ProvisionedServer> GetAsync(string token, string id, CancellationToken ct);
 	public abstract Task DeleteAsync(string token, string id, CancellationToken ct);
+	public abstract Task EnableBackupsAsync(string token, string id, CancellationToken ct);
 
 	protected async Task<JsonNode?> SendAsync(HttpMethod method, string path, string token, object? body, CancellationToken ct)
 	{
@@ -129,6 +135,9 @@ public sealed class HetznerProvider(HttpClient http) : JsonProviderBase(http), I
 	public override Task DeleteAsync(string token, string id, CancellationToken ct) =>
 		SendAsync(HttpMethod.Delete, $"/servers/{Uri.EscapeDataString(id)}", token, null, ct);
 
+	public override Task EnableBackupsAsync(string token, string id, CancellationToken ct) =>
+		SendAsync(HttpMethod.Post, $"/servers/{Uri.EscapeDataString(id)}/actions/enable_backup", token, new { }, ct);
+
 	static ProvisionedServer Parse(JsonNode server) => new(
 		server["id"]!.ToString(),
 		server["public_net"]?["ipv4"]?["ip"]?.GetValue<string>(),
@@ -202,6 +211,9 @@ public sealed class DigitalOceanProvider(HttpClient http) : JsonProviderBase(htt
 	public override Task DeleteAsync(string token, string id, CancellationToken ct) =>
 		SendAsync(HttpMethod.Delete, $"/droplets/{Uri.EscapeDataString(id)}", token, null, ct);
 
+	public override Task EnableBackupsAsync(string token, string id, CancellationToken ct) =>
+		SendAsync(HttpMethod.Post, $"/droplets/{Uri.EscapeDataString(id)}/actions", token, new { type = "enable_backups" }, ct);
+
 	static ProvisionedServer Parse(JsonNode droplet)
 	{
 		var ip = droplet["networks"]?["v4"]?.AsArray()
@@ -272,6 +284,9 @@ public sealed class VultrProvider(HttpClient http) : JsonProviderBase(http)
 	public override Task DeleteAsync(string token, string id, CancellationToken ct) =>
 		SendAsync(HttpMethod.Delete, $"/instances/{Uri.EscapeDataString(id)}", token, null, ct);
 
+	public override Task EnableBackupsAsync(string token, string id, CancellationToken ct) =>
+		SendAsync(HttpMethod.Patch, $"/instances/{Uri.EscapeDataString(id)}", token, new { backups = "enabled" }, ct);
+
 	static ProvisionedServer Parse(JsonNode instance)
 	{
 		var ip = instance["main_ip"]?.GetValue<string>();
@@ -309,6 +324,9 @@ public sealed class LinodeProvider(HttpClient http) : JsonProviderBase(http)
 
 	public override Task DeleteAsync(string token, string id, CancellationToken ct) =>
 		SendAsync(HttpMethod.Delete, $"/linode/instances/{Uri.EscapeDataString(id)}", token, null, ct);
+
+	public override Task EnableBackupsAsync(string token, string id, CancellationToken ct) =>
+		SendAsync(HttpMethod.Post, $"/linode/instances/{Uri.EscapeDataString(id)}/backups/enable", token, new { }, ct);
 
 	static ProvisionedServer Parse(JsonNode linode) => new(
 		linode["id"]!.ToString(),

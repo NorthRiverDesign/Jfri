@@ -250,6 +250,8 @@ public sealed class DeploymentWorker(IServiceScopeFactory scopes, DeploymentQueu
 		// 3. Server.
 		var server = await ResolveServerAsync(db, vault, services, deployment, app, plan, log, ct);
 		var host = await ConnectAsync(run, plan, server, ct);
+		// After the placement check, so a refused deploy changes nothing.
+		await ServerProvisioner.SyncBackupsAsync(db, vault, services.GetRequiredService<IEnumerable<IServerProvider>>(), server, app, plan.Backups.ProviderBackups, log, ct);
 		var cluster = await ClusterAsync(run, server, ct);
 
 		// 4. Deploy.

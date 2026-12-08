@@ -22,6 +22,18 @@ public sealed class DetailsModel(JfriDb db, AppService apps, Vault vault, Deploy
 	public Server? Server { get; private set; }
 	/// <summary>Servers Jfri already manages that this app could join (cheapest option: no new server).</summary>
 	public List<Server> AvailableServers { get; private set; } = [];
+
+	/// <summary>One stop on the level slider.</summary>
+	/// <param name="Cheapest">The cheapest provider quote for the level, if any provider can run it.</param>
+	/// <param name="SharedServer">A server Jfri already runs that the app could join at this level, for nothing extra.</param>
+	/// <param name="Unavailable">Why the app can't run at this level at all.</param>
+	/// <param name="Blocked">Why the deployed app can't move to this level in place.</param>
+	public sealed record TierChoice(Tier Tier, string Name, string Description, CostQuote? Cheapest, Server? SharedServer, string? Unavailable, string? Blocked);
+
+	public List<TierChoice> Tiers { get; private set; } = [];
+	public Tier CurrentTier { get; private set; }
+	public Tier RecommendedTier { get; private set; }
+	public string RecommendedReason { get; private set; } = "";
 	/// <summary>Names of the user's secret settings (values are never shown).</summary>
 	public List<string> SecretNames { get; private set; } = [];
 	public string WebhookUrl { get; private set; } = "";
@@ -54,7 +66,8 @@ public sealed class DetailsModel(JfriDb db, AppService apps, Vault vault, Deploy
 		return Page();
 	}
 
-	public async Task<IActionResult> OnPostOptionsAsync(int id, string? runtime, int? nodes, string? domain, string? acmeEmail, int? databaseStorageGb, bool providerBackups, string? extraEnvironment, CancellationToken ct)
+	/// <summary>Saves the detail settings. The level slider (<see cref="OnPostTierAsync"/>) owns runtime, servers and provider backups.</summary>
+	public async Task<IActionResult> OnPostOptionsAsync(int id, string? domain, string? acmeEmail, int? databaseStorageGb, string? extraEnvironment, CancellationToken ct)
 	{
 		var app = await db.Apps.FirstOrDefaultAsync(a => a.Id == id, ct);
 		if (app is null)
@@ -62,15 +75,6 @@ public sealed class DetailsModel(JfriDb db, AppService apps, Vault vault, Deploy
 			return NotFound();
 		}
 		var options = AppService.Options(app);
-		options.Nodes = nodes > 1 ? DeploymentPlan.ClusterNodes : 1;
-		// A cluster is Kubernetes.
-		options.Runtime = runtime == nameof(RuntimeKind.Compose) && options.Nodes == 1 ? RuntimeKind.Compose : RuntimeKind.Kubernetes;
-		if (options.Nodes != AppService.Options(app).Nodes && app.ServerId is not null)
-		{
-			Error = $"{app.Name} is deployed. Take it down before changing how many servers it runs on: its data stays with the servers it's on.";
-			await LoadAsync(id, ct);
-			return Page();
-		}
 		domain = domain?.Trim().ToLowerInvariant();
 		if (!string.IsNullOrEmpty(domain) && (Uri.CheckHostName(domain) != UriHostNameType.Dns || !domain.Contains('.')))
 		{
@@ -81,12 +85,70 @@ public sealed class DetailsModel(JfriDb db, AppService apps, Vault vault, Deploy
 		options.Domain = string.IsNullOrEmpty(domain) ? null : domain;
 		options.AcmeEmail = string.IsNullOrWhiteSpace(acmeEmail) || !acmeEmail.Contains('@') ? null : acmeEmail.Trim();
 		options.DatabaseStorageGb = Math.Clamp(databaseStorageGb ?? options.DatabaseStorageGb, 1, 500);
-		options.ProviderBackups = providerBackups;
 		options.ExtraEnvironment = ParseEnvironment(extraEnvironment);
 		app.OptionsJson = JsonSerializer.Serialize(options, AppService.Json);
 		await db.SaveChangesAsync(ct);
 		TempData["Message"] = "Plan updated.";
 		return Redirect($"/apps/{id}");
+	}
+
+	/// <summary>
+	/// Moves the app to a level on the slider. Before the first deploy anything goes. A deployed app can
+	/// only change in place (Lowest cost and Backed up share a setup); anything else needs a new setup,
+	/// and Jfri doesn't move data between setups.
+	/// </summary>
+	public async Task<IActionResult> OnPostTierAsync(int id, int? tier, CancellationToken ct)
+	{
+		var app = await db.Apps.FirstOrDefaultAsync(a => a.Id == id, ct);
+		if (app is null)
+		{
+			return NotFound();
+		}
+		var profile = AppService.Profile(app);
+		if (tier is not { } value || !Enum.IsDefined((Tier)value) || !profile.IsDeployable)
+		{
+			return Redirect($"/apps/{id}");
+		}
+		var target = (Tier)value;
+		var options = AppService.Options(app);
+		var current = Planner.Plan(profile, options, app.Name);
+		var next = Jfri.Core.Planning.Tiers.With(options, target);
+		var nextPlan = Planner.Plan(profile, next, app.Name);
+		Error = Jfri.Core.Planning.Tiers.Unavailable(target, profile);
+		if (Error is null && app.ServerId is not null && !SameSetup(current, nextPlan))
+		{
+			Error = await BlockedAsync(app, target, ct);
+		}
+		if (Error is not null)
+		{
+			await LoadAsync(id, ct);
+			return Page();
+		}
+		var changed = Jfri.Core.Planning.Tiers.Of(current) != target;
+		app.OptionsJson = JsonSerializer.Serialize(next, AppService.Json);
+		await db.SaveChangesAsync(ct);
+		TempData["Message"] = !changed ? $"{app.Name} already runs at {Jfri.Core.Planning.Tiers.Name(target)}."
+			: app.ServerId is null ? $"{app.Name} is now planned as {Jfri.Core.Planning.Tiers.Name(target)}."
+			: current.Backups.ProviderBackups && !nextPlan.Backups.ProviderBackups
+				? $"{app.Name} is now {Jfri.Core.Planning.Tiers.Name(target)}. The provider's backups stay on, and billed: turning them off in the provider's console deletes the existing copies, so Jfri leaves that to you."
+			: $"{app.Name} is now {Jfri.Core.Planning.Tiers.Name(target)}. Redeploy to apply it.";
+		return Redirect($"/apps/{id}#level");
+	}
+
+	/// <summary>Two plans run on the same kind of setup, so a deployed app can switch between them in place.</summary>
+	static bool SameSetup(DeploymentPlan a, DeploymentPlan b) => a.Runtime == b.Runtime && a.Nodes == b.Nodes;
+
+	async Task<string> BlockedAsync(App app, Tier target, CancellationToken ct)
+	{
+		var server = await db.Servers.AsNoTracking().FirstOrDefaultAsync(s => s.Id == app.ServerId, ct);
+		// A first deploy that never finished leaves a server but no data: the way out is different.
+		var ran = await db.Deployments.AnyAsync(d => d.AppId == app.Id && d.ServerId == app.ServerId && d.Status == DeploymentStatus.Succeeded && d.Kind != DeploymentKind.Teardown, ct);
+		if (!ran && !await db.Apps.AnyAsync(a => a.Id != app.Id && a.ServerId == app.ServerId, ct))
+		{
+			return $"{app.Name}'s first deploy to {server?.Name ?? "its server"} never finished, so there's no data there yet. To use {Jfri.Core.Planning.Tiers.Name(target)}, remove {server?.Name ?? "the server"} on the Connections page (destroying it there if Jfri created it), then pick the level again.";
+		}
+		return $"{app.Name} already runs on {server?.Name ?? "its server"}. {Jfri.Core.Planning.Tiers.Name(target)} needs a new setup, and Jfri doesn't move data between setups yet: "
+			+ $"taking the app down deletes its database (the nightly dumps stay in /var/lib/jfri/backups/{app.Name}). Take it down first if you want to start over at this level.";
 	}
 
 	/// <summary>Saves a secret setting. The value is encrypted and never rendered back; it applies on the next deploy.</summary>
@@ -217,6 +279,47 @@ public sealed class DetailsModel(JfriDb db, AppService apps, Vault vault, Deploy
 		return result;
 	}
 
+	/// <summary>What each level would cost this app, and which one Jfri recommends.</summary>
+	async Task LoadTiersAsync(App app, IReadOnlyList<ProviderPricing> prices, List<Server> candidates, CancellationToken ct)
+	{
+		CurrentTier = Jfri.Core.Planning.Tiers.Of(Plan!);
+		foreach (var tier in Jfri.Core.Planning.Tiers.All)
+		{
+			var plan = Planner.Plan(Profile, Jfri.Core.Planning.Tiers.With(Options, tier), app.Name);
+			Server? shared = null;
+			foreach (var server in candidates)
+			{
+				if (await ServerPlacement.ProblemAsync(db, app, plan, server, ct) is null)
+				{
+					shared = server;
+					break;
+				}
+			}
+			var blocked = Server is not null && !SameSetup(Plan!, plan) ? await BlockedAsync(app, tier, ct) : null;
+			Tiers.Add(new TierChoice(tier, Jfri.Core.Planning.Tiers.Name(tier), Jfri.Core.Planning.Tiers.Describe(tier, Profile),
+				CostEstimator.Estimate(plan, prices).FirstOrDefault(), shared, Jfri.Core.Planning.Tiers.Unavailable(tier, Profile), blocked));
+		}
+		(RecommendedTier, RecommendedReason) = Jfri.Core.Planning.Tiers.Recommend(Profile);
+		// A higher level that costs no more (an existing server takes it for nothing, or prices tie) is the better deal.
+		if (Server is null)
+		{
+			var baseline = Cost(Tiers[(int)RecommendedTier]);
+			foreach (var choice in Tiers.Where(t => t.Tier > RecommendedTier && t.Unavailable is null))
+			{
+				if (Cost(choice) is { } cost && baseline is { } limit && cost <= limit)
+				{
+					RecommendedTier = choice.Tier;
+					RecommendedReason = choice.SharedServer is not null
+						? $"{choice.SharedServer.Name} already runs Kubernetes and can take it for nothing extra."
+						: "it costs no more than the levels below it here.";
+				}
+			}
+		}
+	}
+
+	/// <summary>Monthly cost of a level in USD for comparing: nothing on a shared server.</summary>
+	static decimal? Cost(TierChoice choice) => choice.SharedServer is not null ? 0 : choice.Cheapest?.TotalUsd;
+
 	async Task<bool> LoadAsync(int id, CancellationToken ct)
 	{
 		var app = await db.Apps.AsNoTracking().FirstOrDefaultAsync(a => a.Id == id, ct);
@@ -229,20 +332,21 @@ public sealed class DetailsModel(JfriDb db, AppService apps, Vault vault, Deploy
 		Options = AppService.Options(app);
 		SecretNames = Options.SecretSettings.Order(StringComparer.Ordinal).ToList();
 		Plan = AppService.Plan(app);
+		Server = app.ServerId is null ? null : await db.Servers.AsNoTracking().FirstOrDefaultAsync(s => s.Id == app.ServerId, ct);
 		if (Plan is not null)
 		{
-			Quotes = await apps.EstimateAsync(Plan, ct);
-		}
-		Server = app.ServerId is null ? null : await db.Servers.AsNoTracking().FirstOrDefaultAsync(s => s.Id == app.ServerId, ct);
-		if (Server is null && Plan is not null)
-		{
-			foreach (var server in await db.Servers.AsNoTracking().Where(s => s.Status == ServerStatus.Ready && s.Host != "" && s.Runtime != null && s.PrimaryServerId == null).OrderBy(s => s.Name).ToListAsync(ct))
+			var prices = await apps.PricesAsync(ct);
+			Quotes = CostEstimator.Estimate(Plan, prices);
+			var candidates = Server is not null ? []
+				: await db.Servers.AsNoTracking().Where(s => s.Status == ServerStatus.Ready && s.Host != "" && s.Runtime != null && s.PrimaryServerId == null).OrderBy(s => s.Name).ToListAsync(ct);
+			foreach (var server in candidates)
 			{
 				if (await ServerPlacement.ProblemAsync(db, app, Plan, server, ct) is null)
 				{
 					AvailableServers.Add(server);
 				}
 			}
+			await LoadTiersAsync(app, prices, candidates, ct);
 		}
 		Deployments = await db.Deployments.AsNoTracking().Where(d => d.AppId == id).OrderByDescending(d => d.Id).Take(10).ToListAsync(ct);
 		WebhookUrl = $"{Request.Scheme}://{Request.Host}/hooks/apps/{id}/deploy";

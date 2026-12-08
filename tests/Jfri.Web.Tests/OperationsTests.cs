@@ -209,6 +209,8 @@ public sealed class OperationsTests
 
 		public Task DeleteAsync(string token, string id, CancellationToken ct) => Task.CompletedTask;
 
+		public Task EnableBackupsAsync(string token, string id, CancellationToken ct) => Task.CompletedTask;
+
 		public Task<ProvisionedLoadBalancer> CreateLoadBalancerAsync(string token, string name, string region, IReadOnlyList<string> serverIds, CancellationToken ct)
 		{
 			Balanced.Add(serverIds);

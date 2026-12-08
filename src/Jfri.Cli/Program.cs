@@ -13,12 +13,17 @@ if (args.Length < 2 || args[0] is "-h" or "--help" or "help")
 	Console.WriteLine("""
 		Usage:
 		  jfri analyze  <repo-dir> [--json]
-		  jfri plan     <repo-dir> [--runtime kubernetes|compose] [--nodes 1|3] [--domain example.com] [--out <dir>]
-		  jfri estimate <repo-dir> [--runtime kubernetes|compose] [--nodes 1|3]
+		  jfri plan     <repo-dir> [--tier lowest|backed-up|resilient|ha] [--domain example.com] [--out <dir>]
+		  jfri estimate <repo-dir> [--tier lowest|backed-up|resilient|ha]
+
+		--tier picks a level from the cheapest setup (one small server, Docker Compose) to
+		high availability (three servers behind a load balancer). The default is resilient
+		(one server, Kubernetes). --runtime kubernetes|compose and --nodes 1|3 set the parts directly.
 
 		analyze   What the app is and what it needs (stack, database, volumes, processes).
 		plan      The production deployment Jfri would run, and the files it generates.
-		estimate  Monthly cost of that deployment at each supported provider.
+		estimate  Monthly cost of that deployment at each supported provider, and the cheapest
+		          price at each level.
 		""");
 	return args.Length == 0 ? 1 : 0;
 }
@@ -58,11 +63,20 @@ var options = new PlanOptions
 	Domain = Option("--domain"),
 	Nodes = Option("--nodes") == "3" ? 3 : 1,
 };
+if (Option("--tier") is { } tierName)
+{
+	if (Tiers.Parse(tierName) is not { } tier)
+	{
+		Console.Error.WriteLine($"Unknown tier {tierName}: use lowest, backed-up, resilient or ha.");
+		return 1;
+	}
+	options = Tiers.With(options, tier);
+}
 var plan = Planner.Plan(profile, options);
 
 if (command == "plan")
 {
-	Console.WriteLine($"Plan for {plan.AppName} ({plan.Runtime})");
+	Console.WriteLine($"Plan for {plan.AppName} ({Tiers.Name(Tiers.Of(plan))}: {plan.Runtime})");
 	foreach (var decision in plan.Decisions)
 	{
 		Console.WriteLine($"  • {decision}");
@@ -96,6 +110,15 @@ if (command == "estimate")
 	{
 		var total = quote.Total.ToString("0.00", CultureInfo.InvariantCulture);
 		Console.WriteLine($"  {quote.Provider.Name,-24} {quote.Server.Name,-28} {total,8} {quote.Currency}/mo  ({(quote.Live ? "live" : "catalog " + quote.AsOf)})");
+	}
+	var (recommended, why) = Tiers.Recommend(profile);
+	Console.WriteLine($"Cheapest at each level (recommended: {Tiers.Name(recommended)}, because {why})");
+	foreach (var tier in Tiers.All)
+	{
+		var cheapest = Tiers.Unavailable(tier, profile) is null ? CostEstimator.Estimate(Planner.Plan(profile, Tiers.With(options, tier)), pricing).FirstOrDefault() : null;
+		Console.WriteLine(cheapest is null
+			? $"  {Tiers.Name(tier),-18} not available for this app"
+			: $"  {Tiers.Name(tier),-18} {cheapest.Total.ToString("0.00", CultureInfo.InvariantCulture),8} {cheapest.Currency}/mo at {cheapest.Provider.Name}");
 	}
 	return 0;
 }

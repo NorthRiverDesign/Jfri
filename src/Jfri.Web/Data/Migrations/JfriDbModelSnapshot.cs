@@ -242,6 +242,9 @@ namespace Jfri.Web.Data.Migrations
                         .IsRequired()
                         .HasColumnType("TEXT");
 
+                    b.Property<bool?>("ProviderBackups")
+                        .HasColumnType("INTEGER");
+
                     b.Property<string>("ProviderServerId")
                         .HasColumnType("TEXT");
 
