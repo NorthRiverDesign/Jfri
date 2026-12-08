@@ -1,6 +1,8 @@
 using System.Net;
 using Jfri.Core.Analysis;
 using Jfri.Core.Planning;
+using Jfri.Core.Providers;
+using Jfri.Core.Pricing;
 using Jfri.Web.Data;
 using Jfri.Web.Services;
 using Microsoft.EntityFrameworkCore;
@@ -34,6 +36,289 @@ public sealed class OperationsTests
 		Backups = new BackupPlan(),
 		Resources = new ResourceEstimate(1, 1024, 10, 512),
 	};
+
+	const string StaticProfile = """{"app":{"stack":"Static","framework":"Static site","port":8080}}""";
+
+	[Fact]
+	public async Task A_deployed_app_never_gets_a_second_server()
+	{
+		using var factory = new JfriFactory();
+		var client = await factory.SignedInAsync();
+		int appId, boxId, otherId;
+		using (var scope = factory.Services.CreateScope())
+		{
+			var db = scope.ServiceProvider.GetRequiredService<JfriDb>();
+			var box = NewServer("box", "203.0.113.7", "Kubernetes");
+			var other = NewServer("other", "203.0.113.8", "Kubernetes");
+			db.Servers.AddRange(box, other);
+			await db.SaveChangesAsync();
+			var app = NewApp("shop", box.Id, vault: scope.ServiceProvider.GetRequiredService<Vault>());
+			app.ProfileJson = StaticProfile;
+			db.Apps.Add(app);
+			await db.SaveChangesAsync();
+			(appId, boxId, otherId) = (app.Id, box.Id, other.Id);
+		}
+
+		// Its page offers redeploying, not buying a server.
+		Assert.DoesNotContain("/deploy?provider=", await client.GetStringAsync($"/apps/{appId}"));
+		var form = await JfriFactory.FormAsync(client, $"/apps/{appId}/deploy");
+		(string, string)[][] attempts =
+		[
+			[("Mode", "new"), ("Provider", "hetzner"), ("Size", "cpx22"), ("Region", "nbg1"), ("Token", "a-hetzner-token-long-enough")],
+			[("Mode", "existing"), ("ServerId", otherId.ToString())],
+		];
+		foreach (var fields in attempts)
+		{
+			var refused = await client.PostAsync($"/apps/{appId}/deploy", JfriFactory.Form(form, fields));
+			Assert.Equal(HttpStatusCode.OK, refused.StatusCode);
+			Assert.Contains("already runs on box", await refused.Content.ReadAsStringAsync());
+		}
+		int runningId;
+		using (var scope = factory.Services.CreateScope())
+		{
+			var db = scope.ServiceProvider.GetRequiredService<JfriDb>();
+			Assert.Empty(db.Deployments);
+			Assert.Empty(db.Connections);
+			var running = new Deployment { AppId = appId, ServerId = boxId, Status = DeploymentStatus.Running };
+			db.Deployments.Add(running);
+			await db.SaveChangesAsync();
+			runningId = running.Id;
+		}
+
+		// A double click while it deploys shows the run in progress instead of queueing another.
+		var again = await client.PostAsync($"/apps/{appId}/deploy", JfriFactory.Form(form, ("Mode", "existing"), ("ServerId", boxId.ToString())));
+		Assert.Equal(HttpStatusCode.Redirect, again.StatusCode);
+		Assert.Equal($"/deployments/{runningId}", again.Headers.Location!.OriginalString);
+		using var check = factory.Services.CreateScope();
+		Assert.Single(check.ServiceProvider.GetRequiredService<JfriDb>().Deployments);
+	}
+
+	[Fact]
+	public async Task The_worker_deploys_to_the_server_an_app_already_has_and_never_moves_it()
+	{
+		using var factory = new JfriFactory();
+		using var scope = factory.Services.CreateScope();
+		var db = scope.ServiceProvider.GetRequiredService<JfriDb>();
+		var box = NewServer("box", "203.0.113.7", "Kubernetes");
+		var other = NewServer("other", "203.0.113.8", "Kubernetes");
+		var broken = NewServer("broken", "", null);
+		broken.Status = ServerStatus.Failed;
+		db.Servers.AddRange(box, other, broken);
+		await db.SaveChangesAsync();
+		var deployed = NewApp("shop", box.Id);
+		var fresh = NewApp("blog", null);
+		var stuck = NewApp("wiki", broken.Id);
+		db.Apps.AddRange(deployed, fresh, stuck);
+		await db.SaveChangesAsync();
+		const string buy = """{"Provider":"hetzner","ConnectionId":1,"Region":"nbg1","Size":"cpx22","Backups":true}""";
+		var ct = CancellationToken.None;
+
+		// A second "create a server" for a deployed app (double click, retry) reuses its server.
+		var reused = await ServerPlacement.ExistingTargetAsync(db, deployed, new Deployment { AppId = deployed.Id, NewServerJson = buy }, ct);
+		Assert.Equal((box.Id, true), (reused!.Value.Server.Id, reused.Value.Reused));
+		Assert.Equal(box.Id, (await ServerPlacement.ExistingTargetAsync(db, deployed, new Deployment { AppId = deployed.Id, ServerId = box.Id }, ct))!.Value.Server.Id);
+		// Moving it would leave its database behind.
+		var move = await Assert.ThrowsAsync<Jfri.Core.Execution.DeploymentFailedException>(() => ServerPlacement.ExistingTargetAsync(db, deployed, new Deployment { AppId = deployed.Id, ServerId = other.Id }, ct));
+		Assert.Contains("doesn't move apps between servers", move.Message);
+		// Only an app without a server gets a new one.
+		Assert.Null(await ServerPlacement.ExistingTargetAsync(db, fresh, new Deployment { AppId = fresh.Id, NewServerJson = buy }, ct));
+		Assert.Equal(other.Id, (await ServerPlacement.ExistingTargetAsync(db, fresh, new Deployment { AppId = fresh.Id, ServerId = other.Id }, ct))!.Value.Server.Id);
+		await Assert.ThrowsAsync<Jfri.Core.Execution.DeploymentFailedException>(() => ServerPlacement.ExistingTargetAsync(db, stuck, new Deployment { AppId = stuck.Id, NewServerJson = buy }, ct));
+	}
+
+	[Fact]
+	public async Task A_new_app_is_offered_the_servers_it_can_share_and_a_checklist_while_it_deploys()
+	{
+		using var factory = new JfriFactory();
+		var client = await factory.SignedInAsync();
+		int appId, deploymentId;
+		using (var scope = factory.Services.CreateScope())
+		{
+			var db = scope.ServiceProvider.GetRequiredService<JfriDb>();
+			var shared = NewServer("cluster", "203.0.113.8", "Kubernetes");
+			var compose = NewServer("small", "203.0.113.9", "Compose");
+			db.Servers.AddRange(shared, compose);
+			await db.SaveChangesAsync();
+			db.Apps.Add(NewApp("blog", compose.Id));
+			var app = NewApp("shop", null, vault: scope.ServiceProvider.GetRequiredService<Vault>());
+			app.ProfileJson = StaticProfile;
+			db.Apps.Add(app);
+			await db.SaveChangesAsync();
+			var deployment = new Deployment { AppId = app.Id, NewServerJson = """{"Provider":"hetzner","ConnectionId":1,"Region":"nbg1","Size":"cpx22","Backups":true}""", Status = DeploymentStatus.Failed };
+			db.Deployments.Add(deployment);
+			await db.SaveChangesAsync();
+			(appId, deploymentId) = (app.Id, deployment.Id);
+		}
+
+		var page = await client.GetStringAsync($"/apps/{appId}");
+		Assert.Contains("Deploy on cluster", page);
+		Assert.DoesNotContain("Deploy on small", page);
+		var progress = await client.GetStringAsync($"/deployments/{deploymentId}");
+		Assert.Contains("Create a server on Hetzner Cloud", progress);
+		Assert.Contains("data-match=\"Creating server|Using server\"", progress);
+		Assert.Contains("Secure the server and install Kubernetes", progress);
+	}
+
+	[Fact]
+	public async Task Several_repositories_can_be_added_at_once_and_none_twice()
+	{
+		using var factory = new JfriFactory();
+		var client = await factory.SignedInAsync();
+		int appId;
+		using (var scope = factory.Services.CreateScope())
+		{
+			var db = scope.ServiceProvider.GetRequiredService<JfriDb>();
+			var app = NewApp("shop", null);
+			db.Apps.Add(app);
+			await db.SaveChangesAsync();
+			appId = app.Id;
+		}
+		var form = await JfriFactory.FormAsync(client, "/");
+
+		// Adding a repository that's already here opens it rather than adding it again.
+		var again = await client.PostAsync("/?handler=Connect", JfriFactory.Form(form, ("RepoUrl", " https://example.com/acme/shop/ ")));
+		Assert.Equal(HttpStatusCode.Redirect, again.StatusCode);
+		Assert.Equal($"/apps/{appId}", again.Headers.Location!.OriginalString);
+
+		// Each repository in a list gets its own answer, and bad URLs never reach git.
+		var several = await client.PostAsync("/?handler=Connect", JfriFactory.Form(form, ("RepoUrl", "https://example.com/acme/shop\nfile:///etc\r\nhttp://example.com/acme/blog")));
+		Assert.Equal(HttpStatusCode.OK, several.StatusCode);
+		var html = await several.Content.ReadAsStringAsync();
+		Assert.Contains("https://example.com/acme/shop: already here as shop.", html);
+		Assert.Contains("file:///etc: ", html);
+		Assert.Contains("http://example.com/acme/blog: ", html);
+		Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Combine(factory.DataDir, "workspaces")));
+		using var check = factory.Services.CreateScope();
+		Assert.Single(check.ServiceProvider.GetRequiredService<JfriDb>().Apps);
+	}
+
+	/// <summary>A provider that answers at once: servers get 203.0.113.N, the load balancer 198.51.100.7.</summary>
+	sealed class FakeProvider(ProviderInfo info) : IServerProvider, ILoadBalancerProvider
+	{
+		public ProviderInfo Info => info;
+		public List<string> Created { get; } = [];
+		public List<IReadOnlyList<string>> Balanced { get; } = [];
+
+		public Task<ProvisionedServer> CreateAsync(string token, CreateServerRequest request, CancellationToken ct)
+		{
+			Created.Add(request.Name);
+			return Task.FromResult(new ProvisionedServer(Created.Count.ToString(), null, false));
+		}
+
+		public Task<ProvisionedServer> GetAsync(string token, string id, CancellationToken ct) => Task.FromResult(new ProvisionedServer(id, $"203.0.113.{id}", true));
+
+		public Task DeleteAsync(string token, string id, CancellationToken ct) => Task.CompletedTask;
+
+		public Task<ProvisionedLoadBalancer> CreateLoadBalancerAsync(string token, string name, string region, IReadOnlyList<string> serverIds, CancellationToken ct)
+		{
+			Balanced.Add(serverIds);
+			return Task.FromResult(new ProvisionedLoadBalancer("lb-1", null, false));
+		}
+
+		public Task<ProvisionedLoadBalancer> GetLoadBalancerAsync(string token, string id, CancellationToken ct) => Task.FromResult(new ProvisionedLoadBalancer(id, "198.51.100.7", true));
+
+		public Task DeleteLoadBalancerAsync(string token, string id, CancellationToken ct) => Task.CompletedTask;
+	}
+
+	[Fact]
+	public async Task A_cluster_is_three_recorded_servers_behind_a_load_balancer()
+	{
+		using var factory = new JfriFactory();
+		using var scope = factory.Services.CreateScope();
+		var db = scope.ServiceProvider.GetRequiredService<JfriDb>();
+		var vault = scope.ServiceProvider.GetRequiredService<Vault>();
+		var connection = new Connection { Provider = "digitalocean", Name = "DO", EncryptedToken = vault.Protect("do-token"), Hint = "oken" };
+		var app = NewApp("shop", null);
+		db.AddRange(connection, app);
+		await db.SaveChangesAsync();
+		var deployment = new Deployment { AppId = app.Id };
+		db.Deployments.Add(deployment);
+		await db.SaveChangesAsync();
+		var provider = new FakeProvider(ProviderCatalog.DigitalOcean);
+		var log = new List<string>();
+
+		var primary = await ServerProvisioner.CreateAsync(db, vault, provider, connection, new NewServerSpec("digitalocean", connection.Id, "nyc3", "s-2vcpu-4gb", true, Nodes: 3), app, deployment, log.Add, TimeSpan.Zero, CancellationToken.None);
+
+		var servers = await db.Servers.OrderBy(s => s.Id).ToListAsync();
+		Assert.Equal(3, servers.Count);
+		Assert.All(servers, s => Assert.Equal(ServerStatus.Ready, s.Status));
+		Assert.Equal((3, "lb-1", "198.51.100.7"), (primary.Nodes, primary.LoadBalancerId, primary.LoadBalancerIp));
+		Assert.Equal("198.51.100.7", primary.PublicAddress);
+		Assert.All(servers.Skip(1), s => Assert.Equal(primary.Id, s.PrimaryServerId));
+		Assert.Equal(["1", "2", "3"], Assert.Single(provider.Balanced));
+		Assert.Equal((primary.Id, primary.Id), (app.ServerId!.Value, deployment.ServerId!.Value));
+		// The join token is generated, kept encrypted, and only the first server has it.
+		var token = vault.Unprotect(primary.EncryptedClusterToken!);
+		Assert.Matches("^[A-Za-z0-9]{48}$", token);
+		Assert.DoesNotContain(token, primary.EncryptedClusterToken);
+		Assert.All(servers.Skip(1), s => Assert.Null(s.EncryptedClusterToken));
+		Assert.StartsWith($"==> {Jfri.Core.Execution.DeploymentSteps.CreatingServer} ", log[0]);
+
+		// The cluster takes cluster apps only, and apps go to its first server.
+		var single = Plan("blog", RuntimeKind.Kubernetes);
+		var clustered = new DeploymentPlan { AppName = "blog", Runtime = RuntimeKind.Kubernetes, Nodes = 3, App = single.App, Backups = new BackupPlan(), Resources = single.Resources };
+		var blog = NewApp("blog", null);
+		db.Apps.Add(blog);
+		await db.SaveChangesAsync();
+		Assert.Contains("set this app to run on 3 servers", await ServerPlacement.ProblemAsync(db, blog, single, primary, CancellationToken.None));
+		Assert.Null(await ServerPlacement.ProblemAsync(db, blog, clustered, primary, CancellationToken.None));
+		Assert.Contains("one of a cluster's servers", await ServerPlacement.ProblemAsync(db, blog, clustered, servers[1], CancellationToken.None));
+		Assert.Contains("is a single server", await ServerPlacement.ProblemAsync(db, blog, clustered, NewServer("solo", "203.0.113.50", null), CancellationToken.None));
+	}
+
+	[Fact]
+	public async Task Providers_without_a_load_balancer_never_start_buying_a_cluster()
+	{
+		using var factory = new JfriFactory();
+		using var scope = factory.Services.CreateScope();
+		var db = scope.ServiceProvider.GetRequiredService<JfriDb>();
+		var vault = scope.ServiceProvider.GetRequiredService<Vault>();
+		var connection = new Connection { Provider = "vultr", Name = "Vultr", EncryptedToken = vault.Protect("v-token"), Hint = "oken" };
+		var app = NewApp("shop", null);
+		db.AddRange(connection, app);
+		await db.SaveChangesAsync();
+		var provider = new FakeProvider(ProviderCatalog.Vultr);
+
+		await Assert.ThrowsAsync<Jfri.Core.Execution.DeploymentFailedException>(() => ServerProvisioner.CreateAsync(db, vault, provider, connection, new NewServerSpec("vultr", connection.Id, "ewr", "vc2-2c-4gb", false, Nodes: 3), app, new Deployment { AppId = app.Id }, _ => { }, TimeSpan.Zero, CancellationToken.None));
+
+		Assert.Empty(provider.Created);
+		Assert.Empty(db.Servers);
+	}
+
+	[Fact]
+	public async Task A_cluster_is_removed_as_a_whole()
+	{
+		using var factory = new JfriFactory();
+		var client = await factory.SignedInAsync();
+		int primaryId, memberId;
+		using (var scope = factory.Services.CreateScope())
+		{
+			var db = scope.ServiceProvider.GetRequiredService<JfriDb>();
+			var primary = NewServer("lead", "203.0.113.1", "Kubernetes");
+			primary.Nodes = 3;
+			primary.LoadBalancerIp = "198.51.100.7";
+			db.Servers.Add(primary);
+			await db.SaveChangesAsync();
+			var members = new[] { NewServer("second", "203.0.113.2", null), NewServer("third", "203.0.113.3", null) };
+			foreach (var member in members)
+			{
+				member.PrimaryServerId = primary.Id;
+			}
+			db.Servers.AddRange(members);
+			await db.SaveChangesAsync();
+			(primaryId, memberId) = (primary.Id, members[0].Id);
+		}
+		var form = await JfriFactory.FormAsync(client, "/connections");
+
+		var refused = await client.PostAsync("/connections?handler=DeleteServer", JfriFactory.Form(form, ("id", memberId.ToString())));
+		Assert.Equal(HttpStatusCode.OK, refused.StatusCode);
+		Assert.Contains("Remove lead to remove the whole cluster", await refused.Content.ReadAsStringAsync());
+
+		var removed = await client.PostAsync("/connections?handler=DeleteServer", JfriFactory.Form(form, ("id", primaryId.ToString())));
+		Assert.Equal(HttpStatusCode.Redirect, removed.StatusCode);
+		using var check = factory.Services.CreateScope();
+		Assert.Empty(check.ServiceProvider.GetRequiredService<JfriDb>().Servers);
+	}
 
 	[Fact]
 	public async Task Apps_that_would_clash_on_a_server_are_kept_apart()

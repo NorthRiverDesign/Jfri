@@ -71,6 +71,20 @@ public sealed class Server
 	/// <summary>Runtime installed on the server (Kubernetes or Compose); null until first deploy.</summary>
 	public string? Runtime { get; set; }
 	public string Status { get; set; } = ServerStatus.Ready;
+	/// <summary>
+	/// Servers in the cluster this server leads (1: a single server). Apps deploy to the first server of a
+	/// cluster; the others point at it with <see cref="PrimaryServerId"/>.
+	/// </summary>
+	public int Nodes { get; set; } = 1;
+	/// <summary>For the second and later servers of a cluster: the cluster's first server.</summary>
+	public int? PrimaryServerId { get; set; }
+	/// <summary>A cluster's provider load balancer, on its first server.</summary>
+	public string? LoadBalancerId { get; set; }
+	public string? LoadBalancerIp { get; set; }
+	/// <summary>The k3s join token of a cluster (on its first server), encrypted.</summary>
+	public string? EncryptedClusterToken { get; set; }
+	/// <summary>The address apps on this server are reached at: a cluster's load balancer, else the server.</summary>
+	public string PublicAddress => LoadBalancerIp ?? Host;
 	public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 }
 
@@ -144,4 +158,4 @@ public sealed class Deployment
 }
 
 /// <summary>What to create when a deployment provisions a new server.</summary>
-public sealed record NewServerSpec(string Provider, int ConnectionId, string Region, string Size, bool Backups);
+public sealed record NewServerSpec(string Provider, int ConnectionId, string Region, string Size, bool Backups, int Nodes = 1);

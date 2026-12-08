@@ -17,7 +17,7 @@ public sealed class ScriptTests
 	public static TheoryData<string, RuntimeKind> Plans()
 	{
 		var data = new TheoryData<string, RuntimeKind>();
-		foreach (var fixture in new[] { "laravel-mysql", "laravel-sqlite", "aspnet-postgres", "next-prisma", "django-celery", "static-site", "dockerfile-only" })
+		foreach (var fixture in new[] { "laravel-mysql", "laravel-sqlite", "aspnet-postgres", "next-prisma", "django-celery", "static-site", "php-plain", "dockerfile-only" })
 		{
 			data.Add(fixture, RuntimeKind.Kubernetes);
 			data.Add(fixture, RuntimeKind.Compose);
@@ -39,6 +39,8 @@ public sealed class ScriptTests
 			ServerScripts.CheckImage(plan, "abc123-rev"),
 			ServerScripts.Release(plan, "abc123-rev"),
 			ServerScripts.Teardown(plan.AppName),
+			ServerScripts.ClusterBootstrap(new("203.0.113.1", "203.0.113.1", ["203.0.113.2", "203.0.113.3"]), "Abcdefghijklmnopqrstuvwxyz0123456789", 2222),
+			ServerScripts.ClusterBootstrap(new("203.0.113.2", "203.0.113.1", ["203.0.113.1", "203.0.113.3"]), "Abcdefghijklmnopqrstuvwxyz0123456789"),
 		};
 		scripts.AddRange(ArtifactBuilder.Build(plan, context).Where(a => a.Path.EndsWith(".sh", StringComparison.Ordinal)).Select(a => a.Content));
 		foreach (var script in scripts)
@@ -173,6 +175,48 @@ public sealed class ScriptTests
 		}
 	}
 
+	/// <summary>A fake curl: answers verification calls (-sk) with <paramref name="answers"/> in turn (status:body, the last one repeats); certificate checks (no -k) get <paramref name="certExit"/>.</summary>
+	static string FakeCurl(int certExit, params string[] answers) => $$"""
+		k=0; out=/dev/null; args=("$@")
+		for ((i=0; i<${#args[@]}; i++)); do case "${args[$i]}" in -sk) k=1;; -o) out=${args[$((i+1))]};; esac; done
+		if [ $k = 0 ]; then exit {{certExit}}; fi
+		n=$(cat "$0.n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$0.n"
+		answers=({{string.Join(' ', answers.Select(a => $"'{a}'"))}})
+		a=${answers[$(( n <= ${#answers[@]} ? n - 1 : ${#answers[@]} - 1 ))]}
+		printf '%s\n' "${a#*:}" > "$out"; printf '%s' "${a%%:*}"
+		""";
+
+	[Fact]
+	public async Task Verify_waits_for_the_route_and_warns_when_the_certificate_is_not_trusted()
+	{
+		var plan = Fixtures.Plan("static-site");
+		Assert.Null(plan.App.HealthCheckPath);
+		// Traefik's own 404 means the route isn't live yet; the app's answer (even a 404) means it is.
+		var (result, calls) = await RunWithFakes(ServerScripts.Verify(plan, "shop.example.com"),
+			("curl", FakeCurl(60, "404:404 page not found", "404:404 page not found", "404:No such page")), ("sleep", "exit 0"));
+
+		Assert.True(result.ExitCode == 0, result.Output);
+		Assert.Contains("HTTP 404 from https://shop.example.com/", result.Output);
+		Assert.Contains("certificate isn't trusted yet", result.Output);
+		Assert.Equal(3, Regex.Count(calls, "^curl -sk", RegexOptions.Multiline));
+
+		var trusted = await RunWithFakes(ServerScripts.Verify(plan, "shop.example.com"), ("curl", FakeCurl(0, "200:hello")), ("sleep", "exit 0"));
+		Assert.True(trusted.Result.ExitCode == 0, trusted.Result.Output);
+		Assert.Contains("certificate is trusted", trusted.Result.Output);
+	}
+
+	[Fact]
+	public async Task Verify_needs_a_healthy_answer_from_the_health_check_path()
+	{
+		var plan = Fixtures.Plan("laravel-mysql");
+		Assert.Equal("/up", plan.App.HealthCheckPath);
+		var (result, calls) = await RunWithFakes(ServerScripts.Verify(plan, "shop.example.com"), ("curl", FakeCurl(0, "503:Down", "404:Not Found")), ("sleep", "exit 0"));
+
+		Assert.Equal(1, result.ExitCode);
+		Assert.Contains("didn't answer through the proxy (last status: 404)", result.Output);
+		Assert.Equal(36, Regex.Count(calls, "^curl -sk", RegexOptions.Multiline));
+	}
+
 	[Fact]
 	public async Task A_rollback_loads_a_build_docker_still_has_into_k3s()
 	{
@@ -285,7 +329,7 @@ public sealed class ScriptTests
 		}
 	}
 
-	public static TheoryData<string> ComposeFixtures() => new(["laravel-mysql", "laravel-sqlite", "aspnet-postgres", "next-prisma", "django-celery", "static-site", "dockerfile-only"]);
+	public static TheoryData<string> ComposeFixtures() => new(["laravel-mysql", "laravel-sqlite", "aspnet-postgres", "next-prisma", "django-celery", "static-site", "php-plain", "dockerfile-only"]);
 
 	[Theory]
 	[MemberData(nameof(ComposeFixtures))]

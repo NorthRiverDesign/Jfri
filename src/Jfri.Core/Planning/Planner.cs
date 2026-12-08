@@ -21,9 +21,25 @@ public static partial class Planner
 		var decisions = new List<string>();
 		var warnings = new List<string>(profile.Warnings);
 
-		decisions.Add(options.Runtime == RuntimeKind.Kubernetes
-			? "Runtime: single-node Kubernetes (k3s) with Traefik and automatic Let's Encrypt certificates."
-			: "Runtime: Docker Compose behind Caddy with automatic HTTPS. The lightest production setup for one server.");
+		var nodes = options.Runtime == RuntimeKind.Kubernetes && options.Nodes > 1 ? DeploymentPlan.ClusterNodes : 1;
+		if (nodes > 1 && profile.Needs(ServiceKind.Sqlite))
+		{
+			nodes = 1;
+			warnings.Add("SQLite keeps its data in a file on one server, so this app runs on one server. Move it to PostgreSQL or MySQL to run it on three.");
+		}
+		if (nodes > 1)
+		{
+			decisions.Add($"Runtime: a {nodes}-server Kubernetes (k3s) cluster behind the provider's load balancer. Every server runs the control plane (embedded etcd) and the app, so it keeps serving when one fails.");
+			decisions.Add("Storage: Longhorn keeps a copy of the database and every volume on each server, so they come back on another server if one fails.");
+			decisions.Add("HTTPS: cert-manager gets Let's Encrypt certificates and keeps them in the cluster, so every server can serve them. Traffic between servers is encrypted (WireGuard).");
+			decisions.Add("Images: built once and shared between the servers by k3s' embedded registry mirror.");
+		}
+		else
+		{
+			decisions.Add(options.Runtime == RuntimeKind.Kubernetes
+				? "Runtime: single-node Kubernetes (k3s) with Traefik and automatic Let's Encrypt certificates."
+				: "Runtime: Docker Compose behind Caddy with automatic HTTPS. The lightest production setup for one server.");
+		}
 		decisions.Add(app.BuildStrategy == BuildStrategy.ExistingDockerfile
 			? $"Build: the repository's own {app.DockerfilePath} (an existing Dockerfile always wins over inference)."
 			: $"Build: a generated multi-stage Dockerfile for {app.Framework ?? app.Stack.ToString()} {app.RuntimeVersion}, running as a non-root user.");
@@ -49,7 +65,7 @@ public static partial class Planner
 
 		// Processes
 		var hasLocalState = profile.PersistentPaths.Count > 0;
-		var webReplicas = options.WebReplicas ?? (options.Runtime == RuntimeKind.Kubernetes && !profile.Needs(ServiceKind.Sqlite) ? 2 : 1);
+		var webReplicas = options.WebReplicas ?? (options.Runtime == RuntimeKind.Kubernetes && !profile.Needs(ServiceKind.Sqlite) ? Math.Max(2, nodes) : 1);
 		if (profile.Needs(ServiceKind.Sqlite))
 		{
 			webReplicas = 1;
@@ -63,6 +79,7 @@ public static partial class Planner
 				Kind = spec.Kind,
 				Command = spec.Command,
 				Replicas = spec.Kind == ProcessKind.Web ? webReplicas : 1,
+				MaxReplicas = spec.Kind == ProcessKind.Web && webReplicas > 1 && options.Runtime == RuntimeKind.Kubernetes ? (nodes > 1 ? webReplicas * 2 : webReplicas + 2) : null,
 				Resources = ProcessResources(app.Stack, spec.Kind),
 			});
 			if (spec.Kind != ProcessKind.Web)
@@ -72,7 +89,10 @@ public static partial class Planner
 		}
 		if (webReplicas > 1)
 		{
-			decisions.Add($"Web: {webReplicas} replicas with rolling updates and a disruption budget, so deploys don't drop requests.");
+			var web = processes.First(p => p.Kind == ProcessKind.Web);
+			decisions.Add(web.MaxReplicas is { } max
+				? $"Web: {webReplicas} load-balanced replicas{(nodes > 1 ? " spread across the servers" : "")}, scaling up to {max} under CPU load, with rolling updates, connection draining and a disruption budget, so deploys and restarts don't drop requests."
+				: $"Web: {webReplicas} replicas with rolling updates and a disruption budget, so deploys don't drop requests.");
 		}
 		if (app.ReleaseCommand is not null)
 		{
@@ -88,7 +108,11 @@ public static partial class Planner
 			volumes.Add(new PlannedVolume(volumeName, path.ContainerPath, size, path.Reason));
 			decisions.Add($"Volume \"{volumeName}\" at {path.ContainerPath}: {path.Reason}.");
 		}
-		if (hasLocalState && options.Runtime == RuntimeKind.Kubernetes && webReplicas > 1)
+		if (hasLocalState && nodes > 1)
+		{
+			decisions.Add("Replicas on every server share their volumes (Longhorn, read-write-many).");
+		}
+		else if (hasLocalState && options.Runtime == RuntimeKind.Kubernetes && webReplicas > 1)
 		{
 			decisions.Add("Replicas share their volumes on the single node. To scale across nodes, move uploads to object storage.");
 		}
@@ -128,7 +152,7 @@ public static partial class Planner
 		};
 		if (backups.Enabled)
 		{
-			decisions.Add($"Backups: nightly database dump at 03:15 UTC kept for {backups.RetentionDays} days on the server{(backups.ProviderBackups ? ", plus the provider's whole-server backups for off-machine copies" : "")}.");
+			decisions.Add($"Backups: nightly database dump at 03:15 UTC kept for {backups.RetentionDays} days {(nodes > 1 ? "in the cluster's replicated storage" : "on the server")}{(backups.ProviderBackups ? ", plus the provider's whole-server backups for off-machine copies" : "")}.");
 		}
 		else if (services.Any(s => s.IsDatabase))
 		{
@@ -145,7 +169,9 @@ public static partial class Planner
 		}
 		if (string.IsNullOrWhiteSpace(options.Domain))
 		{
-			decisions.Add("Address: <app>.<server-ip>.sslip.io until you point a domain at the server, so HTTPS works from the first deploy.");
+			decisions.Add(nodes > 1
+				? "Address: <app>.<load-balancer-ip>.sslip.io until you point a domain at the load balancer, so HTTPS works from the first deploy."
+				: "Address: <app>.<server-ip>.sslip.io until you point a domain at the server, so HTTPS works from the first deploy.");
 		}
 
 		var plan = new DeploymentPlan
@@ -166,7 +192,8 @@ public static partial class Planner
 			Domain = string.IsNullOrWhiteSpace(options.Domain) ? null : options.Domain.Trim().ToLowerInvariant(),
 			AcmeEmail = string.IsNullOrWhiteSpace(options.AcmeEmail) ? null : options.AcmeEmail.Trim(),
 			Backups = backups,
-			Resources = Estimate(options.Runtime, processes, services, volumes),
+			Resources = Estimate(options.Runtime, nodes, processes, services, volumes),
+			Nodes = nodes,
 			Decisions = decisions,
 			Warnings = warnings,
 		};
@@ -250,16 +277,23 @@ public static partial class Planner
 		};
 	}
 
-	static ResourceEstimate Estimate(RuntimeKind runtime, List<PlannedProcess> processes, List<PlannedService> services, List<PlannedVolume> volumes)
+	/// <summary>
+	/// What each server needs. A cluster's servers are sized so the others carry everything while one is
+	/// down, and also run etcd, Longhorn and cert-manager.
+	/// </summary>
+	static ResourceEstimate Estimate(RuntimeKind runtime, int nodes, List<PlannedProcess> processes, List<PlannedService> services, List<PlannedVolume> volumes)
 	{
 		// Size for typical usage (between request and limit), plus OS and platform overhead.
-		var platformMb = runtime == RuntimeKind.Kubernetes ? 900 : 250;
+		var platformMb = runtime == RuntimeKind.Kubernetes ? (nodes > 1 ? 1800 : 900) : 250;
+		var share = Math.Max(1, nodes - 1);
 		const int osMb = 350;
 		var workloads = processes.Select(p => (p.Resources, p.Replicas)).Concat(services.Select(s => (s.Resources, Replicas: 1))).ToList();
-		var typicalMb = workloads.Sum(w => (w.Resources.MemoryRequest + w.Resources.MemoryLimit) / 2 * w.Replicas);
-		var minimumMb = workloads.Sum(w => w.Resources.MemoryRequest * w.Replicas) + platformMb + osMb;
-		var memory = Math.Max(typicalMb + platformMb + osMb, runtime == RuntimeKind.Kubernetes ? 2048 : 1024);
-		var cpu = Math.Max(runtime == RuntimeKind.Kubernetes ? 2 : 1, Math.Ceiling(workloads.Sum(w => w.Resources.CpuRequest * w.Replicas) / 1000.0 * 2));
+		// Room for the replicas the autoscaler may add under load, so they don't squeeze the database.
+		var burstMb = processes.Sum(p => p.Resources.MemoryRequest * ((p.MaxReplicas ?? p.Replicas) - p.Replicas));
+		var typicalMb = (workloads.Sum(w => (w.Resources.MemoryRequest + w.Resources.MemoryLimit) / 2 * w.Replicas) + burstMb) / share;
+		var minimumMb = (workloads.Sum(w => w.Resources.MemoryRequest * w.Replicas) + burstMb) / share + platformMb + osMb;
+		var memory = Math.Max(typicalMb + platformMb + osMb, runtime == RuntimeKind.Kubernetes ? (nodes > 1 ? 4096 : 2048) : 1024);
+		var cpu = Math.Max(runtime == RuntimeKind.Kubernetes ? 2 : 1, Math.Ceiling(workloads.Sum(w => w.Resources.CpuRequest * w.Replicas) / 1000.0 * 2 / share));
 		var disk = 25 // OS, container runtime, a few image revisions
 			+ services.Sum(s => s.StorageGb) * 2 // data plus on-server backups
 			+ volumes.Sum(v => v.SizeGb);

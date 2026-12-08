@@ -38,12 +38,28 @@ internal sealed partial class PhpDetector : IStackDetector
 		if (wpConfig is not null && !files.Exists("composer.json"))
 		{
 			var app = NewApp("", "WordPress", RuntimeDefaults.Php);
+			WithoutComposer(app);
 			app.DocumentRoot = "";
 			app.AddEvidence(wpConfig, "WordPress config");
 			var c = new Candidate(app) { Score = 85 };
 			WordPressNeeds(c, wpConfig, "wp-content");
 			yield return c;
 		}
+		// A plain PHP site without Composer: an index.php at the root or in public/.
+		else if (!files.FindByName("composer.json").Any() && files.FirstExisting("index.php", "public/index.php") is { } index)
+		{
+			var app = NewApp("", "PHP", RuntimeDefaults.Php);
+			WithoutComposer(app);
+			app.DocumentRoot = RepoFiles.DirectoryOf(index);
+			app.AddEvidence(index, "PHP entry point (no Composer)");
+			yield return new Candidate(app) { Score = 65 };
+		}
+	}
+
+	static void WithoutComposer(AppProfile app)
+	{
+		app.PackageManager = null;
+		app.BuildCommand = null;
 	}
 
 	static Candidate Build(RepoFiles files, string dir, string composerPath, JsonElement composer, HashSet<string> require)

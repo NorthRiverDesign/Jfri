@@ -16,6 +16,8 @@ public sealed class DeployModel(JfriDb db, AppService apps, Vault vault, Deploym
 	public List<ServerType> Sizes { get; private set; } = [];
 	public string Currency { get; private set; } = "USD";
 	public string? SelectedSize { get; private set; }
+	/// <summary>Sizes the app can't run on (too little memory or disk, or the wrong CPU architecture).</summary>
+	public HashSet<string> TooSmall { get; private set; } = [];
 	public List<Connection> Connections { get; private set; } = [];
 	public List<Server> Servers { get; private set; } = [];
 	/// <summary>The server this app already runs on (or was being set up on), if any.</summary>
@@ -34,6 +36,20 @@ public sealed class DeployModel(JfriDb db, AppService apps, Vault vault, Deploym
 			return NotFound();
 		}
 		var app = await db.Apps.FirstAsync(a => a.Id == id, ct);
+		// One run at a time per app: a double click or a second tab must not buy a second server.
+		var running = await db.Deployments.AsNoTracking()
+			.Where(d => d.AppId == id && (d.Status == DeploymentStatus.Queued || d.Status == DeploymentStatus.Running))
+			.OrderByDescending(d => d.Id).FirstOrDefaultAsync(ct);
+		if (running is not null)
+		{
+			TempData["Message"] = $"{app.Name} is already on its way. Here's the progress.";
+			return Redirect($"/deployments/{running.Id}");
+		}
+		if (app.ServerId is { } current && (mode != "existing" || serverId != current))
+		{
+			Error = $"{app.Name} already runs on {(CurrentServer?.Name ?? "a server")}, with its database. Redeploy it there, or take it down first: Jfri doesn't move apps between servers.";
+			return Page();
+		}
 		if (mode == "existing")
 		{
 			var server = Servers.FirstOrDefault(s => s.Id == serverId);
@@ -54,6 +70,16 @@ public sealed class DeployModel(JfriDb db, AppService apps, Vault vault, Deploym
 		if (Provider is null || Sizes.All(s => s.Id != size) || Provider.Regions.All(r => r.Id != region))
 		{
 			Error = "Choose a provider, size and region.";
+			return Page();
+		}
+		if (Plan.IsCluster && !Provider.SupportsClusters)
+		{
+			Error = $"Jfri can't put a load balancer in front of {Provider.Name} servers yet. Clusters run on DigitalOcean and Hetzner Cloud.";
+			return Page();
+		}
+		if (TooSmall.Contains(size!))
+		{
+			Error = $"That size is too small for {app.Name}: it needs at least {Plan.Resources.MinimumMemoryMb / 1024.0:0.#} GB RAM and {Plan.Resources.DiskGb} GB disk.";
 			return Page();
 		}
 		Connection? connection;
@@ -82,7 +108,7 @@ public sealed class DeployModel(JfriDb db, AppService apps, Vault vault, Deploym
 			Error = $"Add a {Provider.Name} API token.";
 			return Page();
 		}
-		var deployment = await scheduler.QueueAsync(app, null, new NewServerSpec(Provider.Id, connection.Id, region!, size!, backups), "manual", ct);
+		var deployment = await scheduler.QueueAsync(app, null, new NewServerSpec(Provider.Id, connection.Id, region!, size!, backups, Plan.Nodes), "manual", ct);
 		return Redirect($"/deployments/{deployment.Id}");
 	}
 
@@ -96,7 +122,7 @@ public sealed class DeployModel(JfriDb db, AppService apps, Vault vault, Deploym
 		}
 		App = app;
 		Plan = plan;
-		Servers = await db.Servers.AsNoTracking().Where(s => s.Status == ServerStatus.Ready && s.Host != "").OrderBy(s => s.Name).ToListAsync(ct);
+		Servers = await db.Servers.AsNoTracking().Where(s => s.Status == ServerStatus.Ready && s.Host != "" && s.PrimaryServerId == null).OrderBy(s => s.Name).ToListAsync(ct);
 		CurrentServer = Servers.FirstOrDefault(s => s.Id == app.ServerId);
 		foreach (var server in Servers)
 		{
@@ -111,7 +137,8 @@ public sealed class DeployModel(JfriDb db, AppService apps, Vault vault, Deploym
 			var pricing = await apps.PricingAsync(Provider, ct);
 			Currency = pricing.Currency;
 			Sizes = pricing.ServerTypes.OrderBy(t => t.MonthlyPrice).ToList();
-			SelectedSize = size ?? Jfri.Core.Pricing.CostEstimator.Quote(plan.Resources, plan.Backups.ProviderBackups, false, pricing)?.Server.Id;
+			TooSmall = Sizes.Where(t => !Jfri.Core.Pricing.CostEstimator.CanRun(t, plan)).Select(t => t.Id).ToHashSet();
+			SelectedSize = size ?? Jfri.Core.Pricing.CostEstimator.Quote(plan.Resources, plan.Backups.ProviderBackups, false, pricing, plan.Nodes)?.Server.Id;
 			Connections = await db.Connections.AsNoTracking().Where(c => c.Provider == Provider.Id).OrderBy(c => c.Name).ToListAsync(ct);
 		}
 		return true;

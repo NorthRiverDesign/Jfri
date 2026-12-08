@@ -5,20 +5,69 @@
 }
 <section class="card hero">
 	<h1>Deploy a repository</h1>
-	<p class="muted">Paste a repository URL. Jfri works out the stack, database, storage and background jobs, then shows what it will run and what it costs at each provider.</p>
+	<ol class="how small muted">
+		<li>Paste one repository URL, or several (one per line).</li>
+		<li>Jfri works out the stack, database, storage and background jobs, and what it costs at each provider.</li>
+		<li>Pick a provider. Jfri creates and secures the server and deploys your app with HTTPS, backups and rolling updates.</li>
+	</ol>
 	<form method="post" asp-page-handler="Connect" class="connect">
-		<label>Repository URL <input name="RepoUrl" value="@Model.RepoUrl" placeholder="https://github.com/you/your-app" required inputmode="url" autocomplete="off" /></label>
+		@if (Model.GitHubRepositories is { } repos)
+		{
+			<fieldset class="repos">
+				<legend>Tick the repositories to deploy</legend>
+				@if (repos.Count == 0)
+				{
+					<p class="small muted">Every repository this GitHub token can read is already here.</p>
+				}
+				@foreach (var repo in repos)
+				{
+					<label class="choice"><input type="checkbox" name="Selected" value="@repo.Url" /> <span><strong>@repo.FullName</strong>@(repo.Private ? " (private)" : "") <small class="muted">@(repo.Language is null ? "" : $"{repo.Language} · ")@repo.Description</small></span></label>
+				}
+			</fieldset>
+		}
+		<label><span>Repository URLs <small>(one per line)</small></span> <textarea name="RepoUrl" rows="2" placeholder="https://github.com/you/your-app" autocomplete="off" spellcheck="false">@Model.RepoUrl</textarea></label>
 		<details>
-			<summary>Branch or private repository</summary>
+			<summary>Branch or private repositories</summary>
 			<label>Branch <input name="Branch" value="@Model.Branch" placeholder="default branch" autocomplete="off" /></label>
-			<label>Access token <small>(read-only; stored encrypted)</small> <input name="Token" type="password" autocomplete="off" /></label>
+			<label>Access token <small>(read-only; stored encrypted; used for every repository above)</small> <input name="Token" type="password" autocomplete="off" /></label>
 		</details>
 		@if (Model.Error is not null)
 		{
 			<p class="error">@Model.Error</p>
 		}
+		@if (Model.Added is not null)
+		{
+			<p class="flash">@Model.Added</p>
+		}
+		@if (Model.Problems.Count > 0)
+		{
+			<ul class="error small">
+				@foreach (var problem in Model.Problems)
+				{
+					<li>@problem</li>
+				}
+			</ul>
+		}
 		<button type="submit" class="primary">Analyze</button>
 	</form>
+	@if (Model.GitHubRepositories is null)
+	{
+		@if (Model.HasGitHub)
+		{
+			<p><a href="/?handler=GitHub">Pick from your GitHub repositories</a></p>
+		}
+		else
+		{
+			<details>
+				<summary>Pick from your GitHub repositories instead</summary>
+				<form method="post" asp-page-handler="ConnectGitHub">
+					<p class="small muted">Create a fine-grained token at github.com → Settings → Developer settings → Personal access tokens, with read-only <em>Contents</em> access to the repositories Jfri may deploy. Jfri stores it encrypted, uses it to list and clone them, and never shows it again.</p>
+					<label>GitHub token <input name="GitHubToken" type="password" autocomplete="off" required /></label>
+					<button type="submit">Connect GitHub</button>
+				</form>
+			</details>
+		}
+	}
 </section>
 
 @if (Model.Apps.Count > 0)

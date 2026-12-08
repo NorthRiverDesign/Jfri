@@ -4,6 +4,7 @@ using Jfri.Core.Analysis;
 using Jfri.Core.Planning;
 using Jfri.Core.Pricing;
 using Jfri.Core.Providers;
+using Jfri.Core.Sources;
 
 namespace Jfri.Core.Tests;
 
@@ -175,6 +176,22 @@ public sealed class ProviderTests
 	}
 
 	[Fact]
+	public async Task A_server_hetzner_created_is_returned_even_if_backups_fail()
+	{
+		var handler = new FakeHttpHandler((request, _) => request.RequestUri!.AbsolutePath switch
+		{
+			"/v1/ssh_keys" => (HttpStatusCode.Created, """{"ssh_key":{"id":42,"name":"k"}}"""),
+			"/v1/servers" => (HttpStatusCode.Created, """{"server":{"id":7,"status":"initializing","public_net":{"ipv4":{"ip":"203.0.113.5"}}}}"""),
+			_ => (HttpStatusCode.Locked, """{"error":{"code":"locked","message":"server is locked"}}"""),
+		});
+		var server = await new HetznerProvider(new HttpClient(handler)).CreateAsync("tok", new CreateServerRequest("jfri-shop-abc", "nbg1", "cpx22", "ssh-ed25519 AAAA test", Backups: true), CancellationToken.None);
+
+		// Jfri must record the server it's paying for, so the failure becomes a warning, not an exception.
+		Assert.Equal("7", server.Id);
+		Assert.Contains("server is locked", server.Warning);
+	}
+
+	[Fact]
 	public async Task DigitalOcean_reads_the_public_ip_from_networks()
 	{
 		var handler = new FakeHttpHandler((_, _) => (HttpStatusCode.OK, """{"droplet":{"id":99,"status":"active","networks":{"v4":[{"ip_address":"10.0.0.2","type":"private"},{"ip_address":"198.51.100.9","type":"public"}]}}}"""));
@@ -205,6 +222,26 @@ public sealed class ProviderTests
 		var handler = new FakeHttpHandler((_, _) => (HttpStatusCode.Forbidden, """{"error":{"code":"forbidden","message":"insufficient permissions"}}"""));
 		var error = await Assert.ThrowsAsync<ProviderApiException>(() => new HetznerProvider(new HttpClient(handler)).GetAsync("tok", "1", CancellationToken.None));
 		Assert.Contains("insufficient permissions", error.Message);
+	}
+
+	[Fact]
+	public async Task GitHub_lists_readable_repositories_page_by_page()
+	{
+		var full = "[" + string.Join(",", Enumerable.Range(1, 100).Select(i => $$"""{"full_name":"you/r{{i}}","html_url":"https://github.com/you/r{{i}}","private":false,"archived":{{(i == 3 ? "true" : "false")}}}""")) + "]";
+		var handler = new FakeHttpHandler((request, _) => request.RequestUri!.Query.EndsWith("&page=1", StringComparison.Ordinal)
+			? (HttpStatusCode.OK, full)
+			: (HttpStatusCode.OK, """[{"full_name":"org/api","html_url":"https://github.com/org/api","private":true,"archived":false,"language":"Go"}]"""));
+		var repos = await new GitHubClient(new HttpClient(handler)).ListAsync("ghp_token", CancellationToken.None);
+
+		Assert.Equal(2, handler.Requests.Count);
+		Assert.Equal(100, repos.Count);
+		Assert.DoesNotContain(repos, r => r.FullName == "you/r3");
+		Assert.True(repos.Single(r => r.FullName == "org/api").Private);
+		Assert.All(handler.Requests, r => Assert.Equal("Bearer ghp_token", r.Authorization));
+
+		var refused = new FakeHttpHandler((_, _) => (HttpStatusCode.Unauthorized, """{"message":"Bad credentials"}"""));
+		var error = await Assert.ThrowsAsync<GitHubApiException>(() => new GitHubClient(new HttpClient(refused)).ListAsync("bad", CancellationToken.None));
+		Assert.Contains("didn't accept the token", error.Message);
 	}
 
 	[Fact]

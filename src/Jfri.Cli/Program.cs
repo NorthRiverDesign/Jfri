@@ -13,8 +13,8 @@ if (args.Length < 2 || args[0] is "-h" or "--help" or "help")
 	Console.WriteLine("""
 		Usage:
 		  jfri analyze  <repo-dir> [--json]
-		  jfri plan     <repo-dir> [--runtime kubernetes|compose] [--domain example.com] [--out <dir>]
-		  jfri estimate <repo-dir> [--runtime kubernetes|compose]
+		  jfri plan     <repo-dir> [--runtime kubernetes|compose] [--nodes 1|3] [--domain example.com] [--out <dir>]
+		  jfri estimate <repo-dir> [--runtime kubernetes|compose] [--nodes 1|3]
 
 		analyze   What the app is and what it needs (stack, database, volumes, processes).
 		plan      The production deployment Jfri would run, and the files it generates.
@@ -56,6 +56,7 @@ var options = new PlanOptions
 {
 	Runtime = (Option("--runtime") ?? "kubernetes").StartsWith("comp", StringComparison.OrdinalIgnoreCase) ? RuntimeKind.Compose : RuntimeKind.Kubernetes,
 	Domain = Option("--domain"),
+	Nodes = Option("--nodes") == "3" ? 3 : 1,
 };
 var plan = Planner.Plan(profile, options);
 
@@ -70,7 +71,7 @@ if (command == "plan")
 	{
 		Console.WriteLine($"  ! {warning}");
 	}
-	Console.WriteLine($"  Server needs: {plan.Resources}");
+	Console.WriteLine(plan.IsCluster ? $"  Each of the {plan.Nodes} servers needs: {plan.Resources}" : $"  Server needs: {plan.Resources}");
 	var outDir = Option("--out");
 	if (outDir is not null)
 	{

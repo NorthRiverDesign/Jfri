@@ -26,7 +26,7 @@
 			@foreach (var c in Model.Connections)
 			{
 				<li class="row">
-					<span><strong>@(ProviderCatalog.Find(c.Provider)?.Name ?? c.Provider)</strong> <small class="muted">@c.Name · @c.Hint</small></span>
+					<span><strong>@(ProviderCatalog.Find(c.Provider)?.Name ?? (c.Provider == Jfri.Core.Sources.GitHubClient.ConnectionId ? "GitHub (repository list)" : c.Provider))</strong> <small class="muted">@c.Name · @c.Hint</small></span>
 					<form method="post" asp-page-handler="DeleteConnection"><input type="hidden" name="id" value="@c.Id" /><button type="submit" class="link danger">Remove</button></form>
 				</li>
 			}
@@ -55,7 +55,7 @@
 			@foreach (var s in Model.Servers)
 			{
 				<li class="row">
-					<span><strong>@s.Name</strong> <small class="muted">@(s.Host == "" ? "(no address yet)" : s.Host) · @s.Provider@(s.Size is null ? "" : $" {s.Size}") · @(s.Runtime ?? "not set up yet") · @s.Status</small></span>
+					<span><strong>@s.Name</strong> <small class="muted">@(s.Host == "" ? "(no address yet)" : s.Host) · @s.Provider@(s.Size is null ? "" : $" {s.Size}") · @(s.Runtime ?? "not set up yet") · @s.Status@(s.Nodes > 1 ? $" · leads a {s.Nodes}-server cluster{(s.LoadBalancerIp is null ? "" : $", load balancer {s.LoadBalancerIp}")}" : "")@(s.PrimaryServerId is null ? "" : " · cluster server")</small></span>
 					<form method="post" asp-page-handler="DeleteServer">
 						<input type="hidden" name="id" value="@s.Id" />
 						@if (s.Provider != "ssh" && s.ProviderServerId is not null)

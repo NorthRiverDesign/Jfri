@@ -115,6 +115,15 @@ public sealed partial class ConnectionsModel(JfriDb db, Vault vault, IEnumerable
 		{
 			return Redirect("/connections#servers");
 		}
+		if (server.PrimaryServerId is { } primaryId)
+		{
+			var primary = await db.Servers.AsNoTracking().FirstOrDefaultAsync(s => s.Id == primaryId, ct);
+			Error = $"{server.Name} is one of {primary?.Name ?? "a cluster"}'s servers. Remove {primary?.Name ?? "the cluster's first server"} to remove the whole cluster.";
+			await LoadAsync(ct);
+			return Page();
+		}
+		// A cluster goes as a whole: its other servers and its load balancer with it.
+		var members = await db.Servers.Where(s => s.PrimaryServerId == server.Id).ToListAsync(ct);
 		if (destroy && server.ProviderServerId is not null && server.ConnectionId is not null)
 		{
 			var connection = await db.Connections.FirstOrDefaultAsync(c => c.Id == server.ConnectionId, ct);
@@ -127,7 +136,20 @@ public sealed partial class ConnectionsModel(JfriDb db, Vault vault, IEnumerable
 			}
 			try
 			{
-				await provider.DeleteAsync(vault.Unprotect(connection.EncryptedToken), server.ProviderServerId, ct);
+				var token = vault.Unprotect(connection.EncryptedToken);
+				if (server.LoadBalancerId is not null && provider is ILoadBalancerProvider balancer)
+				{
+					await balancer.DeleteLoadBalancerAsync(token, server.LoadBalancerId, ct);
+					server.LoadBalancerId = null;
+					await db.SaveChangesAsync(ct);
+				}
+				foreach (var member in members.Where(m => m.ProviderServerId is not null))
+				{
+					await provider.DeleteAsync(token, member.ProviderServerId!, ct);
+					db.Servers.Remove(member);
+					await db.SaveChangesAsync(ct);
+				}
+				await provider.DeleteAsync(token, server.ProviderServerId, ct);
 			}
 			catch (Exception ex) when (ex is ProviderApiException or HttpRequestException)
 			{
@@ -137,9 +159,11 @@ public sealed partial class ConnectionsModel(JfriDb db, Vault vault, IEnumerable
 				return Page();
 			}
 		}
+		db.Servers.RemoveRange(members.Where(m => db.Entry(m).State != EntityState.Detached));
 		db.Servers.Remove(server);
 		await db.SaveChangesAsync(ct);
-		TempData["Message"] = destroy ? $"Destroyed {server.Name}." : $"Removed {server.Name} from Jfri (the server itself keeps running).";
+		var what = members.Count > 0 ? $"{server.Name} and its {members.Count} other servers{(server.LoadBalancerIp is null ? "" : " and load balancer")}" : server.Name;
+		TempData["Message"] = destroy ? $"Destroyed {what}." : $"Removed {what} from Jfri (the servers keep running).";
 		return Redirect("/connections#servers");
 	}
 

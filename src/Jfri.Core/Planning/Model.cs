@@ -36,6 +36,11 @@ public sealed class PlanOptions
 	/// <summary>Contact e-mail for Let's Encrypt.</summary>
 	public string? AcmeEmail { get; set; }
 	public int? WebReplicas { get; set; }
+	/// <summary>
+	/// Servers to run on: 1, or 3 for a Kubernetes cluster behind the provider's load balancer that keeps
+	/// serving when a server fails (replicated storage, control plane on every server).
+	/// </summary>
+	public int Nodes { get; set; } = 1;
 	public int DatabaseStorageGb { get; set; } = 10;
 	public int VolumeStorageGb { get; set; } = 5;
 	public bool Backups { get; set; } = true;
@@ -59,6 +64,11 @@ public sealed class PlannedProcess
 	/// <summary>Command override; null runs the image's default command.</summary>
 	public string? Command { get; init; }
 	public int Replicas { get; set; } = 1;
+	/// <summary>
+	/// Upper bound for the Kubernetes autoscaler (CPU-based), which then owns the replica count between
+	/// <see cref="Replicas"/> and this. Null: a fixed replica count.
+	/// </summary>
+	public int? MaxReplicas { get; set; }
 	public required Resources Resources { get; init; }
 }
 
@@ -140,11 +150,18 @@ public sealed class DeploymentPlan
 	public string? Domain { get; init; }
 	public string? AcmeEmail { get; init; }
 	public required BackupPlan Backups { get; init; }
+	/// <summary>What each server needs (for a cluster: enough to carry everything with one server down).</summary>
 	public required ResourceEstimate Resources { get; init; }
+	/// <summary>Servers the app runs on: 1, or <see cref="ClusterNodes"/> for a cluster behind a load balancer.</summary>
+	public int Nodes { get; init; } = 1;
 	/// <summary>Why Jfri chose what it chose, in plain language.</summary>
 	public List<string> Decisions { get; init; } = [];
 	public List<string> Warnings { get; init; } = [];
 
+	public const int ClusterNodes = 3;
+	/// <summary>Kubernetes storage class for clusters: Longhorn keeps a copy of every volume on each server.</summary>
+	public const string ClusterStorageClass = "longhorn";
+	public bool IsCluster => Nodes > 1;
 	public string Namespace => AppName;
 	public string ImageRepository => $"jfri/{AppName}";
 	public PlannedProcess? Web => Processes.FirstOrDefault(p => p.Kind == ProcessKind.Web);

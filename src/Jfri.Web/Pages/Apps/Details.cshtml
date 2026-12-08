@@ -111,6 +111,11 @@ else
 					<label class="choice"><input type="radio" name="Runtime" value="Kubernetes" checked="@(options.Runtime == RuntimeKind.Kubernetes)" /> Kubernetes (k3s): rolling deploys, self-healing</label>
 					<label class="choice"><input type="radio" name="Runtime" value="Compose" checked="@(options.Runtime == RuntimeKind.Compose)" /> Docker Compose: lighter, fits smaller servers</label>
 				</fieldset>
+				<fieldset>
+					<legend>Servers</legend>
+					<label class="choice"><input type="radio" name="Nodes" value="1" checked="@(options.Nodes <= 1)" /> <span>One server: replicas survive crashes and deploys</span></label>
+					<label class="choice"><input type="radio" name="Nodes" value="@DeploymentPlan.ClusterNodes" checked="@(options.Nodes > 1)" /> <span>@DeploymentPlan.ClusterNodes servers behind a load balancer: keeps running if a server fails (Kubernetes, DigitalOcean or Hetzner Cloud; beta)</span></label>
+				</fieldset>
 				<label>Domain <small>(optional; point its DNS A record at the server)</small> <input name="Domain" value="@options.Domain" placeholder="app.example.com" /></label>
 				<label>Let's Encrypt e-mail <small>(optional)</small> <input name="AcmeEmail" type="email" value="@options.AcmeEmail" /></label>
 				<label>Database disk (GB) <input name="DatabaseStorageGb" type="number" min="1" max="500" value="@options.DatabaseStorageGb" /></label>
@@ -154,9 +159,28 @@ else
 	</section>
 
 	<section>
-		<h2>Monthly cost</h2>
-		<p class="muted small">One server sized for this app: about @plan.Resources. Prices exclude tax.</p>
+		<h2>@(Model.Server is null ? "Pick where it runs" : "Monthly cost")</h2>
+		<p class="muted small">@(plan.IsCluster ? $"{plan.Nodes} servers, each sized to carry the app while another is down: about {plan.Resources}, plus a load balancer." : $"One server sized for this app: about {plan.Resources}.") Prices exclude tax.</p>
+		@if (Model.Server is { } runsOn)
+		{
+			<p class="small">@Model.App.Name runs on <strong>@runsOn.Name</strong>. <a href="/apps/@Model.App.Id/deploy">Redeploy</a>, or take it down below to move it elsewhere.</p>
+		}
 		<div class="quotes">
+			@foreach (var shared in Model.AvailableServers)
+			{
+				<article class="card quote suggested">
+					<header>
+						<h3>@shared.Name</h3>
+						<span class="price">@Money(0, "USD")<small> extra</small></span>
+					</header>
+					<p class="small">A server Jfri already runs (@shared.Host@(shared.Size is null ? "" : $", {shared.Size}")). This app needs about @((plan.Resources.MemoryMb / 1024.0).ToString("0.#")) GB RAM of it, on top of what already runs there.</p>
+					<form method="post" asp-page="/Apps/Deploy" asp-route-id="@Model.App.Id">
+						<input type="hidden" name="Mode" value="existing" />
+						<input type="hidden" name="ServerId" value="@shared.Id" />
+						<button type="submit" class="primary">Deploy on @shared.Name</button>
+					</form>
+				</article>
+			}
 			@foreach (var quote in Model.Quotes)
 			{
 				<article class="card quote">
@@ -175,7 +199,10 @@ else
 					{
 						<p class="small muted">@note</p>
 					}
-					<a class="button primary" href="/apps/@Model.App.Id/deploy?provider=@quote.Provider.Id&size=@quote.Server.Id">Deploy on @quote.Provider.Name</a>
+					@if (Model.Server is null)
+					{
+						<a class="button primary" href="/apps/@Model.App.Id/deploy?provider=@quote.Provider.Id&size=@quote.Server.Id">Deploy on @quote.Provider.Name</a>
+					}
 				</article>
 			}
 			<article class="card quote">
@@ -184,7 +211,10 @@ else
 					<span class="price">@Money(0, "USD")<small> extra</small></span>
 				</header>
 				<p class="small">Any Ubuntu/Debian server you can SSH into as root (or with passwordless sudo), with at least @(plan.Resources.MemoryMb / 1024.0)GB RAM.</p>
-				<a class="button" href="/apps/@Model.App.Id/deploy?provider=ssh">Deploy on my server</a>
+				@if (Model.Server is null && !plan.IsCluster)
+				{
+					<a class="button" href="/apps/@Model.App.Id/deploy?provider=ssh">Deploy on my server</a>
+				}
 			</article>
 		</div>
 	</section>

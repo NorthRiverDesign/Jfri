@@ -233,7 +233,7 @@ public sealed class DeploymentWorker(IServiceScopeFactory scopes, DeploymentQueu
 		}
 
 		// 1. Source and plan (fresh clone, so the deploy matches the branch head).
-		log($"==> Fetching {app.RepoUrl}{(app.Branch is null ? "" : $" ({app.Branch})")}");
+		log($"==> {DeploymentSteps.Fetching} {app.RepoUrl}{(app.Branch is null ? "" : $" ({app.Branch})")}");
 		var analyzeError = await services.GetRequiredService<AppService>().AnalyzeAsync(app, ct);
 		if (analyzeError is not null)
 		{
@@ -250,6 +250,7 @@ public sealed class DeploymentWorker(IServiceScopeFactory scopes, DeploymentQueu
 		// 3. Server.
 		var server = await ResolveServerAsync(db, vault, services, deployment, app, plan, log, ct);
 		var host = await ConnectAsync(run, plan, server, ct);
+		var cluster = await ClusterAsync(run, server, ct);
 
 		// 4. Deploy.
 		var checkout = services.GetRequiredService<JfriPaths>().Workspace(app.Id);
@@ -258,9 +259,11 @@ public sealed class DeploymentWorker(IServiceScopeFactory scopes, DeploymentQueu
 			Plan = plan,
 			Revision = deployment.Revision,
 			Secrets = secrets,
-			Host = DeploymentEngine.PublicHost(plan.Domain, server.Host, app.Name),
+			Host = DeploymentEngine.PublicHost(plan.Domain, server.PublicAddress, app.Name),
 			Branch = app.Branch ?? "main",
 			SshPort = server.Port,
+			Cluster = cluster,
+			VerifyAddress = server.LoadBalancerIp ?? "127.0.0.1",
 			WriteSource = (stream, token) => GitRepository.ArchiveAsync(checkout, stream, token),
 		}, host, log, ct);
 
@@ -284,7 +287,7 @@ public sealed class DeploymentWorker(IServiceScopeFactory scopes, DeploymentQueu
 		{
 			throw new DeploymentFailedException("Rolling back", "The saved plan for that build doesn't belong to this app.");
 		}
-		log($"==> Rolling back to {deployment.Revision}{(deployment.Commit is null ? "" : $" (commit {deployment.Commit})")}");
+		log($"==> {DeploymentSteps.RollingBack} {deployment.Revision}{(deployment.Commit is null ? "" : $" (commit {deployment.Commit})")}");
 		var secrets = await SecretsAsync(run, plan, ct);
 		var server = await db.Servers.FirstOrDefaultAsync(s => s.Id == deployment.ServerId, ct)
 			?? throw new DeploymentFailedException("Choosing the server", "The server that build ran on no longer exists.");
@@ -294,9 +297,10 @@ public sealed class DeploymentWorker(IServiceScopeFactory scopes, DeploymentQueu
 			Plan = plan,
 			Revision = deployment.Revision,
 			Secrets = secrets,
-			Host = DeploymentEngine.PublicHost(plan.Domain, server.Host, app.Name),
+			Host = DeploymentEngine.PublicHost(plan.Domain, server.PublicAddress, app.Name),
 			Branch = app.Branch ?? "main",
 			SshPort = server.Port,
+			VerifyAddress = server.LoadBalancerIp ?? "127.0.0.1",
 		}, host, log, ct);
 		app.LiveUrl = url;
 		deployment.Url = url;
@@ -311,7 +315,7 @@ public sealed class DeploymentWorker(IServiceScopeFactory scopes, DeploymentQueu
 		{
 			throw new DeploymentFailedException("Choosing the server", "The app's server no longer exists in Jfri, so there's nothing to take down.");
 		}
-		log($"==> Connecting to {server.Name} ({server.Host})");
+		log($"==> {DeploymentSteps.Connecting} {server.Name} ({server.Host})");
 		var host = CreateHost(db, vault, server);
 		await host.WaitUntilReachableAsync(log, TimeSpan.FromMinutes(2), ct);
 		await new DeploymentEngine().TeardownAsync(app.Name, host, log, ct);
@@ -336,6 +340,27 @@ public sealed class DeploymentWorker(IServiceScopeFactory scopes, DeploymentQueu
 		return all;
 	}
 
+	/// <summary>For a cluster: SSH to its other servers (waiting until they answer) and its join token.</summary>
+	static async Task<ClusterSetup?> ClusterAsync(Run run, Server primary, CancellationToken ct)
+	{
+		if (primary.Nodes <= 1)
+		{
+			return null;
+		}
+		var members = new List<ClusterMember>();
+		foreach (var member in await run.Db.Servers.Where(s => s.PrimaryServerId == primary.Id).OrderBy(s => s.Id).ToListAsync(ct))
+		{
+			var memberHost = CreateHost(run.Db, run.Vault, member);
+			await memberHost.WaitUntilReachableAsync(run.Log, TimeSpan.FromMinutes(6), ct);
+			members.Add(new ClusterMember(memberHost, member.Host));
+		}
+		if (members.Count != primary.Nodes - 1 || primary.EncryptedClusterToken is null)
+		{
+			throw new DeploymentFailedException("Choosing the server", $"{primary.Name} leads a {primary.Nodes}-server cluster, but Jfri only knows {members.Count + 1} of its servers.");
+		}
+		return new ClusterSetup { FirstIp = primary.Host, Token = run.Vault.Unprotect(primary.EncryptedClusterToken), Members = members };
+	}
+
 	/// <summary>Checks the app fits on the server, then waits for SSH.</summary>
 	static async Task<SshRemoteHost> ConnectAsync(Run run, DeploymentPlan plan, Server server, CancellationToken ct)
 	{
@@ -350,11 +375,10 @@ public sealed class DeploymentWorker(IServiceScopeFactory scopes, DeploymentQueu
 
 	async Task<Server> ResolveServerAsync(JfriDb db, Vault vault, IServiceProvider services, Deployment deployment, App app, DeploymentPlan plan, Action<string> log, CancellationToken ct)
 	{
-		if (deployment.ServerId is { } serverId)
+		if (await ServerPlacement.ExistingTargetAsync(db, app, deployment, ct) is var (existing, reused))
 		{
-			var existing = await db.Servers.FirstOrDefaultAsync(s => s.Id == serverId, ct)
-				?? throw new DeploymentFailedException("Choosing the server", "The selected server no longer exists.");
-			log($"==> Using server {existing.Name} ({existing.Host})");
+			deployment.ServerId = existing.Id;
+			log($"==> {DeploymentSteps.UsingServer} {existing.Name} ({existing.Host}){(reused ? $": {app.Name} already runs there, so Jfri won't create another server" : "")}");
 			return existing;
 		}
 		var spec = JsonSerializer.Deserialize<NewServerSpec>(deployment.NewServerJson ?? "null")
@@ -362,50 +386,11 @@ public sealed class DeploymentWorker(IServiceScopeFactory scopes, DeploymentQueu
 		var connection = await db.Connections.FirstOrDefaultAsync(c => c.Id == spec.ConnectionId && c.Provider == spec.Provider, ct)
 			?? throw new DeploymentFailedException("Creating the server", "The provider connection no longer exists.");
 		var provider = services.GetRequiredService<IEnumerable<IServerProvider>>().First(p => p.Info.Id == spec.Provider);
-		var token = vault.Unprotect(connection.EncryptedToken);
-		var name = ServerProviders.ServerName(app.Name);
-		log($"==> Creating server {name} on {provider.Info.Name} ({spec.Size} in {spec.Region})");
-		var keys = await SshKeys.GenerateAsync(name, ct);
-		var server = new Server
+		if (spec.Nodes != plan.Nodes)
 		{
-			Name = name,
-			Provider = spec.Provider,
-			ConnectionId = connection.Id,
-			Region = spec.Region,
-			Size = spec.Size,
-			User = "root",
-			EncryptedPrivateKey = vault.Protect(keys.PrivateKey),
-			PublicKey = keys.PublicKey,
-			Status = ServerStatus.Provisioning,
-		};
-		db.Servers.Add(server);
-		await db.SaveChangesAsync(ct);
-		deployment.ServerId = server.Id;
-
-		var created = await provider.CreateAsync(token, new CreateServerRequest(name, spec.Region, spec.Size, keys.PublicKey, spec.Backups), ct);
-		server.ProviderServerId = created.Id;
-		await db.SaveChangesAsync(ct);
-		log($"Server id {created.Id} created; waiting for it to boot");
-		var deadline = DateTime.UtcNow.AddMinutes(10);
-		var current = created;
-		while (current.Ipv4 is null || !current.Running)
-		{
-			if (DateTime.UtcNow > deadline)
-			{
-				server.Status = ServerStatus.Failed;
-				await db.SaveChangesAsync(ct);
-				throw new DeploymentFailedException("Creating the server", "The server didn't start within 10 minutes. Check the provider console; it may still be billing.");
-			}
-			await Task.Delay(TimeSpan.FromSeconds(5), ct);
-			current = await provider.GetAsync(token, created.Id, ct);
+			throw new DeploymentFailedException("Creating the server", $"The app is planned for {plan.Nodes} server(s), but this deployment was queued for {spec.Nodes}. Start it again from the app's page.");
 		}
-		server.Host = current.Ipv4;
-		server.Status = ServerStatus.Ready;
-		// Remember it right away: if a later step fails, the retry goes to this server instead of buying another.
-		app.ServerId = server.Id;
-		await db.SaveChangesAsync(ct);
-		log($"Server is up at {server.Host}");
-		return server;
+		return await ServerProvisioner.CreateAsync(db, vault, provider, connection, spec, app, deployment, log, TimeSpan.FromSeconds(5), ct);
 	}
 
 	static SshRemoteHost CreateHost(JfriDb db, Vault vault, Server server)

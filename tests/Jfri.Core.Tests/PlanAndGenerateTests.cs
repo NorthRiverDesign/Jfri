@@ -108,6 +108,7 @@ public sealed class GeneratorTests
 	[InlineData("django-celery")]
 	[InlineData("go-api")]
 	[InlineData("static-site")]
+	[InlineData("php-plain")]
 	[InlineData("dockerfile-only")]
 	public void Every_generated_yaml_file_parses(string fixture)
 	{
@@ -168,6 +169,41 @@ public sealed class GeneratorTests
 	}
 
 	[Fact]
+	public void Kubernetes_web_autoscales_and_drains_connections_before_stopping()
+	{
+		var plan = Fixtures.Plan("laravel-mysql");
+		Assert.Equal((2, 4), (plan.Web!.Replicas, plan.Web.MaxReplicas!.Value));
+		Assert.Contains(plan.Decisions, d => d.Contains("scaling up to 4", StringComparison.Ordinal));
+		var docs = ParseYaml(KubernetesGenerator.Generate(plan, new RenderContext("shop.example.com", "rev1", Secrets)).Single(f => f.Path == "k8s/40-app.yaml").Content)
+			.Select(d => (YamlMappingNode)d.RootNode).ToList();
+		YamlMappingNode Named(string kind, string name) => docs.Single(d => ((YamlScalarNode)d["kind"]).Value == kind && ((YamlScalarNode)((YamlMappingNode)d["metadata"])["name"]).Value == name);
+
+		// The autoscaler owns the web replica count: re-applying a fixed count would scale a busy app down on every deploy.
+		var webSpec = (YamlMappingNode)Named("Deployment", "web")["spec"];
+		Assert.False(webSpec.Children.ContainsKey("replicas"));
+		Assert.Equal("1", ((YamlScalarNode)((YamlMappingNode)Named("Deployment", "worker")["spec"])["replicas"]).Value);
+		var hpa = (YamlMappingNode)Named("HorizontalPodAutoscaler", "web")["spec"];
+		Assert.Equal(("2", "4"), (((YamlScalarNode)hpa["minReplicas"]).Value, ((YamlScalarNode)hpa["maxReplicas"]).Value));
+		Assert.Equal("web", ((YamlScalarNode)((YamlMappingNode)hpa["scaleTargetRef"])["name"]).Value);
+		// Scales on real load (CPU per pod, absolute), not on a percentage of the small request.
+		var target = (YamlMappingNode)((YamlMappingNode)((YamlMappingNode)((YamlSequenceNode)hpa["metrics"])[0])["resource"])["target"];
+		Assert.Equal(("AverageValue", "600m"), (((YamlScalarNode)target["type"]).Value, ((YamlScalarNode)target["averageValue"]).Value));
+		// The server is sized with room for the extra replicas (k3s and the OS take 1250 MB).
+		Assert.Equal(plan.Processes.Sum(p => p.Resources.MemoryRequest * (p.MaxReplicas ?? p.Replicas)) + plan.Services.Sum(s => s.Resources.MemoryRequest) + 1250, plan.Resources.MinimumMemoryMb);
+
+		var web = (YamlMappingNode)((YamlSequenceNode)((YamlMappingNode)((YamlMappingNode)webSpec["template"])["spec"])["containers"])[0];
+		Assert.Equal("5", ((YamlScalarNode)((YamlMappingNode)((YamlMappingNode)((YamlMappingNode)web["lifecycle"])["preStop"])["sleep"])["seconds"]).Value);
+
+		// SQLite apps run one web replica: no autoscaler, fixed count. Compose has no autoscaler either.
+		var sqlite = Fixtures.Plan("laravel-sqlite");
+		Assert.Null(sqlite.Web!.MaxReplicas);
+		var sqliteApp = KubernetesGenerator.Generate(sqlite, new RenderContext("shop.example.com", "rev1", SecretGenerator.Fill(sqlite.Secrets, null))).Single(f => f.Path == "k8s/40-app.yaml").Content;
+		Assert.DoesNotContain("HorizontalPodAutoscaler", sqliteApp);
+		Assert.Contains("replicas: 1", sqliteApp);
+		Assert.Null(Fixtures.Plan("laravel-mysql", RuntimeKind.Compose).Web!.MaxReplicas);
+	}
+
+	[Fact]
 	public void Compose_keeps_databases_private_and_escapes_shell_variables()
 	{
 		var plan = Fixtures.Plan("laravel-mysql", RuntimeKind.Compose);
@@ -219,6 +255,20 @@ public sealed class GeneratorTests
 		Assert.StartsWith("# syntax=docker/dockerfile:1", dockerfile);
 		Assert.Contains(runtimeImage, dockerfile);
 		Assert.Contains(userLine, dockerfile);
+	}
+
+	[Fact]
+	public void Plain_php_builds_without_composer()
+	{
+		var plan = Fixtures.Plan("php-plain");
+		var dockerfile = DockerfileGenerator.Generate(plan);
+		Assert.Contains("FROM serversideup/php:8.4-fpm-nginx AS base", dockerfile);
+		Assert.Contains("NGINX_WEBROOT=/var/www/html\n", dockerfile.Replace("\r", "", StringComparison.Ordinal));
+		Assert.DoesNotContain("composer", dockerfile);
+		Assert.DoesNotContain("--from=vendor", dockerfile);
+		Assert.DoesNotContain("composer", CiGenerator.Generate(plan));
+		// The user's example: Kubernetes with load-balanced, autoscaled web replicas.
+		Assert.Equal((2, 4), (plan.Web!.Replicas, plan.Web.MaxReplicas!.Value));
 	}
 
 	[Fact]

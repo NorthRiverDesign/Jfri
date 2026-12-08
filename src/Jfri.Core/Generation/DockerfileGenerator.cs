@@ -101,16 +101,21 @@ public static class DockerfileGenerator
 		var version = app.RuntimeVersion ?? RuntimeDefaults.Php;
 		var webroot = string.IsNullOrEmpty(app.DocumentRoot) ? "/var/www/html" : $"/var/www/html/{app.DocumentRoot}";
 		var laravel = app.Framework == "Laravel";
+		// Plain PHP and WordPress sites without a composer.json have nothing to install.
+		var composer = app.PackageManager == "composer";
 		var sb = new StringBuilder();
 		sb.AppendLine($"FROM serversideup/php:{version}-fpm-nginx AS base");
 		sb.AppendLine("ENV PHP_OPCACHE_ENABLE=1 \\");
 		sb.AppendLine($"    NGINX_WEBROOT={webroot}");
 		sb.AppendLine("WORKDIR /var/www/html");
 		sb.AppendLine();
-		sb.AppendLine("FROM base AS vendor");
-		sb.AppendLine("COPY --chown=www-data:www-data composer.json composer.lock* ./");
-		sb.AppendLine("RUN composer install --no-dev --no-interaction --no-scripts --no-autoloader --prefer-dist");
-		sb.AppendLine();
+		if (composer)
+		{
+			sb.AppendLine("FROM base AS vendor");
+			sb.AppendLine("COPY --chown=www-data:www-data composer.json composer.lock* ./");
+			sb.AppendLine("RUN composer install --no-dev --no-interaction --no-scripts --no-autoloader --prefer-dist");
+			sb.AppendLine();
+		}
 		var assets = app.AssetBuildCommand is not null;
 		if (assets)
 		{
@@ -119,12 +124,18 @@ public static class DockerfileGenerator
 			sb.AppendLine("COPY package.json package-lock.json* yarn.lock* pnpm-lock.yaml* ./");
 			sb.AppendLine("RUN corepack enable && if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; elif [ -f yarn.lock ]; then yarn install --frozen-lockfile; elif [ -f package-lock.json ]; then npm ci; else npm install; fi");
 			sb.AppendLine("COPY . .");
-			sb.AppendLine("COPY --from=vendor /var/www/html/vendor ./vendor");
+			if (composer)
+			{
+				sb.AppendLine("COPY --from=vendor /var/www/html/vendor ./vendor");
+			}
 			sb.AppendLine($"RUN {app.AssetBuildCommand}");
 			sb.AppendLine();
 		}
 		sb.AppendLine("FROM base AS app");
-		sb.AppendLine("COPY --chown=www-data:www-data --from=vendor /var/www/html/vendor ./vendor");
+		if (composer)
+		{
+			sb.AppendLine("COPY --chown=www-data:www-data --from=vendor /var/www/html/vendor ./vendor");
+		}
 		sb.AppendLine("COPY --chown=www-data:www-data . .");
 		if (assets)
 		{
@@ -137,9 +148,9 @@ public static class DockerfileGenerator
 			sb.AppendLine("    && php artisan package:discover --ansi \\");
 			sb.AppendLine("    && ln -sfn ../storage/app/public public/storage");
 		}
-		else
+		else if (composer)
 		{
-			sb.AppendLine("RUN if [ -f composer.json ]; then composer dump-autoload --optimize --no-dev --no-scripts; fi");
+			sb.AppendLine("RUN composer dump-autoload --optimize --no-dev --no-scripts");
 		}
 		var dirs = MkdirFor(plan, "www-data");
 		if (dirs.Length > 0)

@@ -17,7 +17,21 @@ public sealed class DeploymentRequest
 	public string Branch { get; init; } = "main";
 	/// <summary>SSH port the server's firewall must keep open.</summary>
 	public int SshPort { get; init; } = 22;
+	/// <summary>For a multi-server cluster: the other servers and the join token. The host deployed to is the first server.</summary>
+	public ClusterSetup? Cluster { get; init; }
+	/// <summary>Where the final check sends its request: the server itself, or a cluster's load balancer.</summary>
+	public string VerifyAddress { get; init; } = "127.0.0.1";
 }
+
+/// <summary>A cluster's servers other than the first (which <see cref="DeploymentEngine"/> deploys through).</summary>
+public sealed class ClusterSetup
+{
+	public required string FirstIp { get; init; }
+	public required string Token { get; init; }
+	public required IReadOnlyList<ClusterMember> Members { get; init; }
+}
+
+public sealed record ClusterMember(IRemoteHost Host, string Ip);
 
 public sealed class DeploymentFailedException(string step, string message) : Exception(message)
 {
@@ -39,17 +53,30 @@ public sealed class DeploymentEngine
 		var plan = request.Plan;
 		var writeSource = request.WriteSource ?? throw new ArgumentException("A deployment needs the source.", nameof(request));
 		Validate(request);
-		var redact = Redactor(request.Secrets);
+		var redact = Redactor(request.Cluster is null ? request.Secrets : new Dictionary<string, string>(request.Secrets) { ["(cluster token)"] = request.Cluster.Token });
 		void Log(string line) => log(redact(line));
 		var context = new RenderContext(request.Host, request.Revision, request.Secrets);
 		var appDir = ServerScripts.AppDir(plan.AppName);
 
-		await Step("Preparing the server", async () =>
+		await Step(DeploymentSteps.Preparing, async () =>
 		{
-			await Run(host, ServerScripts.Bootstrap(plan.Runtime, plan.AcmeEmail, request.SshPort), Log, "Preparing the server", ct);
+			if (request.Cluster is not { } cluster)
+			{
+				await Run(host, ServerScripts.Bootstrap(plan.Runtime, plan.AcmeEmail, request.SshPort), Log, DeploymentSteps.Preparing, ct);
+				return;
+			}
+			// The first server starts the cluster; the others join one at a time (etcd adds members one by one).
+			var all = new[] { cluster.FirstIp }.Concat(cluster.Members.Select(m => m.Ip)).ToList();
+			var nodes = new[] { (Host: host, Ip: cluster.FirstIp) }.Concat(cluster.Members.Select(m => (m.Host, m.Ip))).ToList();
+			for (var i = 0; i < nodes.Count; i++)
+			{
+				Log($"Server {i + 1} of {nodes.Count} ({nodes[i].Ip}){(i == 0 ? ": starting the cluster" : ": joining the cluster")}");
+				var node = new ServerScripts.ClusterNode(nodes[i].Ip, cluster.FirstIp, all.Where(ip => ip != nodes[i].Ip).ToList());
+				await Run(nodes[i].Host, ServerScripts.ClusterBootstrap(node, cluster.Token, request.SshPort), Log, DeploymentSteps.Preparing, ct);
+			}
 		}, Log);
 
-		await Step("Uploading the source", async () =>
+		await Step(DeploymentSteps.UploadingSource, async () =>
 		{
 			var archive = Path.Combine(Path.GetTempPath(), $"jfri-src-{Guid.NewGuid():N}.tar.gz");
 			try
@@ -69,14 +96,14 @@ public sealed class DeploymentEngine
 		}, Log);
 
 		var dockerfile = plan.App.BuildStrategy == BuildStrategy.ExistingDockerfile ? plan.App.DockerfilePath! : GeneratedDockerfile;
-		await Step("Uploading the configuration", () => UploadConfiguration(host, plan, context, includeDockerfile: true, Log, ct), Log);
+		await Step(DeploymentSteps.UploadingConfiguration, () => UploadConfiguration(host, plan, context, includeDockerfile: true, Log, ct), Log);
 
-		await Step("Building and releasing", async () =>
+		await Step(DeploymentSteps.Building, async () =>
 		{
-			await Run(host, ServerScripts.BuildAndDeploy(plan, request.Revision, dockerfile), Log, "Building and releasing", ct);
+			await Run(host, ServerScripts.BuildAndDeploy(plan, request.Revision, dockerfile), Log, DeploymentSteps.Building, ct);
 		}, Log);
 
-		return await VerifyAsync(host, plan, request.Host, Log, ct);
+		return await VerifyAsync(host, plan, request.Host, request.VerifyAddress, Log, ct);
 	}
 
 	/// <summary>
@@ -92,16 +119,16 @@ public sealed class DeploymentEngine
 		void Log(string line) => log(redact(line));
 		var context = new RenderContext(request.Host, request.Revision, request.Secrets);
 
-		await Step("Checking the earlier build is still on the server", async () =>
+		await Step(DeploymentSteps.CheckingImage, async () =>
 		{
-			await Run(host, ServerScripts.CheckImage(plan, request.Revision), Log, "Checking the earlier build is still on the server", ct);
+			await Run(host, ServerScripts.CheckImage(plan, request.Revision), Log, DeploymentSteps.CheckingImage, ct);
 		}, Log);
-		await Step("Uploading the configuration", () => UploadConfiguration(host, plan, context, includeDockerfile: false, Log, ct), Log);
-		await Step("Releasing", async () =>
+		await Step(DeploymentSteps.UploadingConfiguration, () => UploadConfiguration(host, plan, context, includeDockerfile: false, Log, ct), Log);
+		await Step(DeploymentSteps.Releasing, async () =>
 		{
-			await Run(host, ServerScripts.Release(plan, request.Revision), Log, "Releasing", ct);
+			await Run(host, ServerScripts.Release(plan, request.Revision), Log, DeploymentSteps.Releasing, ct);
 		}, Log);
-		return await VerifyAsync(host, plan, request.Host, Log, ct);
+		return await VerifyAsync(host, plan, request.Host, request.VerifyAddress, Log, ct);
 	}
 
 	/// <summary>Deletes an app from a server: containers, database, volumes, images and files. Backups are kept.</summary>
@@ -111,9 +138,9 @@ public sealed class DeploymentEngine
 		{
 			throw new ArgumentException($"Invalid app name {appName}.");
 		}
-		await Step($"Removing {appName} from the server", async () =>
+		await Step($"{DeploymentSteps.Removing} {appName} from the server", async () =>
 		{
-			await Run(host, ServerScripts.Teardown(appName), log, $"Removing {appName} from the server", ct);
+			await Run(host, ServerScripts.Teardown(appName), log, $"{DeploymentSteps.Removing} {appName} from the server", ct);
 		}, log);
 	}
 
@@ -132,9 +159,13 @@ public sealed class DeploymentEngine
 		{
 			throw new ArgumentException($"Invalid app name {plan.AppName}.");
 		}
-		if (!IsSafeToken(request.Revision) || !IsSafeHost(request.Host))
+		if (!IsSafeToken(request.Revision) || !IsSafeHost(request.Host) || !System.Net.IPAddress.TryParse(request.VerifyAddress, out _))
 		{
-			throw new ArgumentException("Invalid revision or host.");
+			throw new ArgumentException("Invalid revision, host or address.");
+		}
+		if (request.Cluster is not null && !plan.IsCluster)
+		{
+			throw new ArgumentException("A cluster deployment needs a cluster plan.");
 		}
 		// Paths and URLs that came from the repository end up in root shell scripts: allow plain characters only.
 		foreach (var (what, value) in new[] { ("Dockerfile path", plan.App.DockerfilePath), ("build context", plan.BuildContext), ("project path", plan.App.EntryProject), ("document root", plan.App.DocumentRoot) })
@@ -154,7 +185,7 @@ public sealed class DeploymentEngine
 	{
 		var appDir = ServerScripts.AppDir(plan.AppName);
 		var runtimeDir = plan.Runtime == RuntimeKind.Kubernetes ? "k8s" : "compose";
-		await Run(host, $"set -e\nrm -rf '{appDir}/overlay' '{appDir}/{runtimeDir}'\nmkdir -p '{appDir}/overlay/.jfri' '{appDir}/{runtimeDir}'\n", log, "Uploading the configuration", ct);
+		await Run(host, $"set -e\nrm -rf '{appDir}/overlay' '{appDir}/{runtimeDir}'\nmkdir -p '{appDir}/overlay/.jfri' '{appDir}/{runtimeDir}'\n", log, DeploymentSteps.UploadingConfiguration, ct);
 		if (includeDockerfile && plan.App.BuildStrategy == BuildStrategy.Generated)
 		{
 			await Upload(host, $"{appDir}/overlay/{GeneratedDockerfile}", DockerfileGenerator.Generate(plan), "0644", ct);
@@ -168,11 +199,11 @@ public sealed class DeploymentEngine
 		}
 	}
 
-	static async Task<string> VerifyAsync(IRemoteHost host, DeploymentPlan plan, string publicHost, Action<string> log, CancellationToken ct)
+	static async Task<string> VerifyAsync(IRemoteHost host, DeploymentPlan plan, string publicHost, string address, Action<string> log, CancellationToken ct)
 	{
-		await Step("Checking the app answers over HTTPS", async () =>
+		await Step(DeploymentSteps.Verifying, async () =>
 		{
-			await Run(host, ServerScripts.Verify(plan, publicHost), log, "Checking the app answers over HTTPS", ct);
+			await Run(host, ServerScripts.Verify(plan, publicHost, address), log, DeploymentSteps.Verifying, ct);
 		}, log);
 		var url = $"https://{publicHost}";
 		log($"Live at {url}");

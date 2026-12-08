@@ -24,6 +24,10 @@ public static class KubernetesGenerator
 			new($"{Dir}/10-secrets.yaml", Secrets(plan, context), "0600", Sensitive: true),
 			new($"{Dir}/11-config.yaml", Config(plan, context)),
 		};
+		if (plan.IsCluster)
+		{
+			files.Add(new($"{Dir}/05-cluster-issuer.yaml", ClusterIssuer(plan.AcmeEmail)));
+		}
 		if (plan.Services.Count > 0)
 		{
 			files.Add(new($"{Dir}/20-services.yaml", Services(plan)));
@@ -218,7 +222,7 @@ public static class KubernetesGenerator
 				        fsGroup: {uid}
 				        seccompProfile:
 				          type: RuntimeDefault
-				      containers:
+				{Tolerations(plan, "      ")}      containers:
 				        - name: {name}
 				          image: {service.Image}
 				""".TrimEnd());
@@ -259,7 +263,7 @@ public static class KubernetesGenerator
 				    - metadata:
 				        name: data
 				      spec:
-				        accessModes: ["ReadWriteOnce"]
+				{StorageClass(plan, "        ")}        accessModes: ["ReadWriteOnce"]
 				        resources:
 				          requests:
 				            storage: {service.StorageGb}Gi
@@ -305,7 +309,7 @@ public static class KubernetesGenerator
 				  labels:
 				{Labels(plan, "volume", "    ")}
 				spec:
-				  accessModes: ["ReadWriteOnce"]
+				{StorageClass(plan, "  ")}  accessModes: ["{(plan.IsCluster ? "ReadWriteMany" : "ReadWriteOnce")}"]
 				  resources:
 				    requests:
 				      storage: {volume.SizeGb}Gi
@@ -330,8 +334,7 @@ public static class KubernetesGenerator
 				  labels:
 				{Labels(plan, component, "    ", "app")}
 				spec:
-				  replicas: {process.Replicas}
-				  revisionHistoryLimit: 3
+				{(process.MaxReplicas is null ? $"  replicas: {process.Replicas}\n" : "")}  revisionHistoryLimit: 3
 				  strategy:
 				{(singleton ? "    type: Recreate" : "    type: RollingUpdate\n    rollingUpdate:\n      maxUnavailable: 0\n      maxSurge: 1")}
 				  selector:
@@ -346,7 +349,7 @@ public static class KubernetesGenerator
 				        jfri.dev/revision: {Yaml.Q(context.Revision)}
 				    spec:
 				      terminationGracePeriodSeconds: {(process.Kind == ProcessKind.Web ? 30 : 90)}
-				{PodSpecBody(plan, context, process.Command, component, "      ", process.Resources, probes: process.Kind == ProcessKind.Web)}
+				{PodSpecBody(plan, context, process.Command, component, "      ", process.Resources, probes: process.Kind == ProcessKind.Web, spread: process.Kind == ProcessKind.Web && plan.IsCluster)}
 				""");
 		}
 		var web = plan.Web;
@@ -369,6 +372,36 @@ public static class KubernetesGenerator
 				      port: 80
 				      targetPort: {plan.App.Port}
 				""");
+			if (web.MaxReplicas is { } max)
+			{
+				// The autoscaler owns the replica count, so the Deployment leaves it out: re-applying it would
+				// scale a busy app back down on every deploy.
+				docs.Add($"""
+					apiVersion: autoscaling/v2
+					kind: HorizontalPodAutoscaler
+					metadata:
+					  name: web
+					  namespace: {plan.Namespace}
+					  labels:
+					{Labels(plan, "web", "    ", "app")}
+					spec:
+					  scaleTargetRef:
+					    apiVersion: apps/v1
+					    kind: Deployment
+					    name: web
+					  minReplicas: {web.Replicas}
+					  maxReplicas: {max}
+					  metrics:
+					    - type: Resource
+					      resource:
+					        name: cpu
+					        target:
+					          # An absolute target: utilization is measured against the small CPU request, so it would
+					          # scale out at the first trickle of traffic.
+					          type: AverageValue
+					          averageValue: {web.Resources.CpuLimit * 6 / 10}m
+					""");
+			}
 			if (web.Replicas > 1)
 			{
 				docs.Add($"""
@@ -390,11 +423,24 @@ public static class KubernetesGenerator
 	}
 
 	/// <summary>The container part of a pod spec shared by Deployments, the release Job and backups.</summary>
-	static string PodSpecBody(DeploymentPlan plan, RenderContext context, string? command, string name, string indent, Resources resources, bool probes, bool execCommand = true)
+	static string PodSpecBody(DeploymentPlan plan, RenderContext context, string? command, string name, string indent, Resources resources, bool probes, bool execCommand = true, bool spread = false)
 	{
 		var uid = DockerfileGenerator.RuntimeUid(plan.App);
 		var sb = new StringBuilder();
 		sb.AppendLine("automountServiceAccountToken: false");
+		sb.Append(Tolerations(plan, ""));
+		if (spread)
+		{
+			// One replica per server where possible, so losing a server loses at most one.
+			sb.AppendLine("topologySpreadConstraints:");
+			sb.AppendLine("  - maxSkew: 1");
+			sb.AppendLine("    topologyKey: kubernetes.io/hostname");
+			sb.AppendLine("    whenUnsatisfiable: ScheduleAnyway");
+			sb.AppendLine("    labelSelector:");
+			sb.AppendLine("      matchLabels:");
+			sb.AppendLine($"        app.kubernetes.io/name: {plan.AppName}");
+			sb.AppendLine($"        app.kubernetes.io/component: {name}");
+		}
 		sb.AppendLine("securityContext:");
 		if (uid > 0)
 		{
@@ -439,6 +485,11 @@ public static class KubernetesGenerator
 			sb.AppendLine("      periodSeconds: 20");
 			sb.AppendLine("      timeoutSeconds: 5");
 			sb.AppendLine("      failureThreshold: 3");
+			// Keep serving while the proxy drops this pod from its endpoints, so stopping it drops no requests.
+			sb.AppendLine("    lifecycle:");
+			sb.AppendLine("      preStop:");
+			sb.AppendLine("        sleep:");
+			sb.AppendLine("          seconds: 5");
 		}
 		sb.AppendLine("    resources:");
 		sb.AppendLine(ResourceBlock(resources, "      "));
@@ -465,7 +516,7 @@ public static class KubernetesGenerator
 		return Indent(sb.ToString().TrimEnd(), indent);
 	}
 
-	static string Ingress(DeploymentPlan plan, RenderContext context) => $"""
+	static string Ingress(DeploymentPlan plan, RenderContext context) => plan.IsCluster ? ClusterIngress(plan, context) : $"""
 		apiVersion: traefik.io/v1alpha1
 		kind: Middleware
 		metadata:
@@ -503,6 +554,182 @@ public static class KubernetesGenerator
 
 		""";
 
+	/// <summary>
+	/// A cluster's ingress: cert-manager issues the certificate and keeps it in a Secret, so every
+	/// server's Traefik can serve it (Traefik's own ACME store lives on one server).
+	/// </summary>
+	static string ClusterIngress(DeploymentPlan plan, RenderContext context) => $"""
+		apiVersion: traefik.io/v1alpha1
+		kind: Middleware
+		metadata:
+		  name: security-headers
+		  namespace: {plan.Namespace}
+		spec:
+		  headers:
+		    stsSeconds: 31536000
+		    stsIncludeSubdomains: false
+		    contentTypeNosniff: true
+		    referrerPolicy: strict-origin-when-cross-origin
+		---
+		apiVersion: networking.k8s.io/v1
+		kind: Ingress
+		metadata:
+		  name: web
+		  namespace: {plan.Namespace}
+		  annotations:
+		    cert-manager.io/cluster-issuer: letsencrypt
+		    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+		    traefik.ingress.kubernetes.io/router.tls: "true"
+		    traefik.ingress.kubernetes.io/router.middlewares: {plan.Namespace}-security-headers@kubernetescrd
+		spec:
+		  tls:
+		    - hosts: [{Yaml.Q(context.Host)}]
+		      secretName: web-tls
+		  rules:
+		    - host: {Yaml.Q(context.Host)}
+		      http:
+		        paths:
+		          - path: /
+		            pathType: Prefix
+		            backend:
+		              service:
+		                name: web
+		                port:
+		                  number: 80
+
+		""";
+
+	/// <summary>The Let's Encrypt issuer for a cluster (HTTP-01 through Traefik). Cluster-wide; every app applies the same one.</summary>
+	public static string ClusterIssuer(string? acmeEmail)
+	{
+		var sb = new StringBuilder();
+		sb.AppendLine("apiVersion: cert-manager.io/v1");
+		sb.AppendLine("kind: ClusterIssuer");
+		sb.AppendLine("metadata:");
+		sb.AppendLine("  name: letsencrypt");
+		sb.AppendLine("spec:");
+		sb.AppendLine("  acme:");
+		sb.AppendLine("    server: https://acme-v02.api.letsencrypt.org/directory");
+		if (!string.IsNullOrWhiteSpace(acmeEmail))
+		{
+			sb.AppendLine($"    email: {Yaml.Q(acmeEmail)}");
+		}
+		sb.AppendLine("    privateKeySecretRef:");
+		sb.AppendLine("      name: letsencrypt-account");
+		sb.AppendLine("    solvers:");
+		sb.AppendLine("      - http01:");
+		sb.AppendLine("          ingress:");
+		sb.AppendLine("            ingressClassName: traefik");
+		return sb.ToString();
+	}
+
+	/// <summary>
+	/// Cluster-wide add-ons, written to k3s' auto-deploy manifests on the first server: Longhorn
+	/// (replicated volumes; pods on a failed server are moved with their volumes), cert-manager, and
+	/// Traefik with two replicas and no single-server certificate store.
+	/// </summary>
+	public static string ClusterAddons() => """
+		# Managed by Jfri: replicated storage, certificates and ingress for a multi-server cluster.
+		apiVersion: helm.cattle.io/v1
+		kind: HelmChart
+		metadata:
+		  name: longhorn
+		  namespace: kube-system
+		spec:
+		  repo: https://charts.longhorn.io
+		  chart: longhorn
+		  targetNamespace: longhorn-system
+		  createNamespace: true
+		  valuesContent: |-
+		    persistence:
+		      defaultClass: false
+		      defaultClassReplicaCount: 3
+		    defaultSettings:
+		      defaultReplicaCount: 3
+		      nodeDownPodDeletionPolicy: delete-both-statefulset-and-deployment-pod
+		---
+		apiVersion: helm.cattle.io/v1
+		kind: HelmChart
+		metadata:
+		  name: cert-manager
+		  namespace: kube-system
+		spec:
+		  repo: https://charts.jetstack.io
+		  chart: cert-manager
+		  targetNamespace: cert-manager
+		  createNamespace: true
+		  valuesContent: |-
+		    crds:
+		      enabled: true
+		---
+		apiVersion: helm.cattle.io/v1
+		kind: HelmChartConfig
+		metadata:
+		  name: traefik
+		  namespace: kube-system
+		spec:
+		  valuesContent: |-
+		    deployment:
+		      replicas: 2
+		    topologySpreadConstraints:
+		      - maxSkew: 1
+		        topologyKey: kubernetes.io/hostname
+		        whenUnsatisfiable: ScheduleAnyway
+		        labelSelector:
+		          matchLabels:
+		            app.kubernetes.io/name: traefik
+		    additionalArguments:
+		      - "--entrypoints.web.http.redirections.entrypoint.to=:443"
+		      - "--entrypoints.web.http.redirections.entrypoint.scheme=https"
+
+		""";
+
+	static string SolverPolicy(DeploymentPlan plan) => $"""
+		# cert-manager's HTTP-01 solver answers Let's Encrypt through Traefik.
+		apiVersion: networking.k8s.io/v1
+		kind: NetworkPolicy
+		metadata:
+		  name: acme-solver-from-ingress
+		  namespace: {plan.Namespace}
+		spec:
+		  podSelector:
+		    matchLabels:
+		      acme.cert-manager.io/http01-solver: "true"
+		  policyTypes: ["Ingress"]
+		  ingress:
+		    - from:
+		        - namespaceSelector:
+		            matchLabels:
+		              kubernetes.io/metadata.name: kube-system
+		      ports:
+		        - port: 8089
+		---
+
+		""";
+
+	/// <summary>"storageClassName: longhorn" for clusters (replicated across servers); nothing on one server (k3s' local-path default).</summary>
+	static string StorageClass(DeploymentPlan plan, string indent) =>
+		plan.IsCluster ? $"{indent}storageClassName: {DeploymentPlan.ClusterStorageClass}\n" : "";
+
+	/// <summary>On a cluster, pods leave a server that stopped answering after 30 seconds instead of the default five minutes.</summary>
+	static string Tolerations(DeploymentPlan plan, string indent)
+	{
+		if (!plan.IsCluster)
+		{
+			return "";
+		}
+		var sb = new StringBuilder();
+		sb.AppendLine($"{indent}tolerations:");
+		foreach (var key in new[] { "node.kubernetes.io/unreachable", "node.kubernetes.io/not-ready" })
+		{
+			sb.AppendLine($"{indent}  - key: {key}");
+			sb.AppendLine($"{indent}    operator: Exists");
+			sb.AppendLine($"{indent}    effect: NoExecute");
+			sb.AppendLine($"{indent}    tolerationSeconds: 30");
+		}
+		return sb.ToString();
+	}
+
 	static string Backups(DeploymentPlan plan)
 	{
 		var docs = new List<string>
@@ -516,7 +743,7 @@ public static class KubernetesGenerator
 			  labels:
 			{Labels(plan, "backups", "    ")}
 			spec:
-			  accessModes: ["ReadWriteOnce"]
+			{StorageClass(plan, "  ")}  accessModes: ["ReadWriteOnce"]
 			  resources:
 			    requests:
 			      storage: {Math.Max(2, plan.Services.Where(s => s.IsDatabase).Sum(s => s.StorageGb))}Gi
@@ -632,7 +859,7 @@ public static class KubernetesGenerator
 		      ports:
 		        - port: {plan.App.Port}
 		---
-		# Databases and caches accept connections only from pods of this app.
+		{(plan.IsCluster ? SolverPolicy(plan) : "")}# Databases and caches accept connections only from pods of this app.
 		apiVersion: networking.k8s.io/v1
 		kind: NetworkPolicy
 		metadata:
@@ -660,6 +887,15 @@ public static class KubernetesGenerator
 		sb.AppendLine("cd \"$(dirname \"$0\")\"");
 		sb.AppendLine("export KUBECONFIG=${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}");
 		sb.AppendLine($"ns={plan.Namespace}");
+		if (plan.IsCluster)
+		{
+			// The add-ons install in the background after the cluster forms; nothing that needs them can be applied before.
+			sb.AppendLine("echo \"Waiting for the cluster's storage (Longhorn) and certificates (cert-manager)...\"");
+			sb.AppendLine("for i in $(seq 1 120); do kubectl get storageclass longhorn >/dev/null 2>&1 && kubectl get crd clusterissuers.cert-manager.io >/dev/null 2>&1 && break; sleep 5; done");
+			sb.AppendLine("kubectl -n longhorn-system rollout status deployment/longhorn-driver-deployer --timeout=600s");
+			sb.AppendLine("kubectl -n cert-manager rollout status deployment/cert-manager-webhook --timeout=600s");
+			sb.AppendLine("kubectl apply -f 05-cluster-issuer.yaml");
+		}
 		sb.AppendLine("kubectl apply -f 00-namespace.yaml -f 10-secrets.yaml -f 11-config.yaml");
 		if (plan.Volumes.Count > 0)
 		{

@@ -1,7 +1,14 @@
 namespace Jfri.Core.Pricing;
 
-/// <summary>A hosting provider Jfri can price (and, for most, create servers on).</summary>
-public sealed record ProviderInfo(string Id, string Name, string DefaultRegion, IReadOnlyList<RegionInfo> Regions, string TokenHelpUrl, bool PublicPricing);
+/// <summary>
+/// A hosting provider Jfri can price (and, for most, create servers on). <see cref="LoadBalancerMonthly"/>
+/// is set for providers where Jfri can build a three-server cluster behind the provider's load balancer
+/// (in the provider's currency, from the dated catalog).
+/// </summary>
+public sealed record ProviderInfo(string Id, string Name, string DefaultRegion, IReadOnlyList<RegionInfo> Regions, string TokenHelpUrl, bool PublicPricing, decimal? LoadBalancerMonthly = null)
+{
+	public bool SupportsClusters => LoadBalancerMonthly is not null;
+}
 
 public sealed record RegionInfo(string Id, string Name);
 

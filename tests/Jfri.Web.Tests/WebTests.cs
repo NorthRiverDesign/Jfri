@@ -5,12 +5,14 @@ using Jfri.Web.Data;
 using Jfri.Web.Services;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Jfri.Web.Tests;
 
 /// <summary>A Jfri instance with its own throwaway data directory.</summary>
-public sealed class JfriFactory : WebApplicationFactory<Program>
+/// <param name="services">Replaces services for the test (fake HTTP clients and the like).</param>
+public sealed class JfriFactory(Action<IServiceCollection>? services = null) : WebApplicationFactory<Program>
 {
 	public string DataDir { get; } = Directory.CreateTempSubdirectory("jfri-web-test-").FullName;
 
@@ -18,6 +20,10 @@ public sealed class JfriFactory : WebApplicationFactory<Program>
 	{
 		builder.UseSetting("Jfri:DataDir", DataDir);
 		builder.UseEnvironment("Testing");
+		if (services is not null)
+		{
+			builder.ConfigureTestServices(services);
+		}
 	}
 
 	protected override void Dispose(bool disposing)
@@ -192,6 +198,62 @@ public sealed class WebTests
 		Assert.Equal(HttpStatusCode.Accepted, (await Send(otherBranch, Webhooks.Sign(secret, Encoding.UTF8.GetBytes(otherBranch)))).StatusCode);
 		// Valid, but the app has never been deployed, so there's no server to deploy to.
 		Assert.Equal(HttpStatusCode.Conflict, (await Send(body, Webhooks.Sign(secret, Encoding.UTF8.GetBytes(body)))).StatusCode);
+	}
+
+	sealed class StubHandler(Func<HttpRequestMessage, (HttpStatusCode Status, string Body)> respond) : HttpMessageHandler
+	{
+		public List<HttpRequestMessage> Requests { get; } = [];
+
+		protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+		{
+			Requests.Add(request);
+			var (status, body) = respond(request);
+			return Task.FromResult(new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") });
+		}
+	}
+
+	[Fact]
+	public async Task Repositories_can_be_picked_from_github_with_a_token_kept_encrypted()
+	{
+		const string token = "github_pat_11ABCDEFG0123456789_abcdefghijklmnop";
+		var github = new StubHandler(_ => (HttpStatusCode.OK, """
+			[
+			  {"full_name":"you/shop","html_url":"https://github.com/you/shop","private":true,"archived":false,"language":"PHP","description":"Our shop","pushed_at":"2026-12-01T10:00:00Z"},
+			  {"full_name":"you/old","html_url":"https://github.com/you/old","private":false,"archived":true},
+			  {"full_name":"you/blog","html_url":"https://github.com/you/blog","private":false,"archived":false}
+			]
+			"""));
+		using var factory = new JfriFactory(s => s.AddSingleton(new Jfri.Core.Sources.GitHubClient(new HttpClient(github))));
+		var client = await factory.SignedInAsync();
+		using (var scope = factory.Services.CreateScope())
+		{
+			var db = scope.ServiceProvider.GetRequiredService<JfriDb>();
+			db.Apps.Add(new App { Name = "blog", RepoUrl = "https://github.com/you/blog", ProfileJson = "{}", OptionsJson = "{}", EncryptedWebhookSecret = "unused" });
+			await db.SaveChangesAsync();
+		}
+		Assert.Contains("Pick from your GitHub repositories instead", await client.GetStringAsync("/"));
+
+		var form = await JfriFactory.FormAsync(client, "/");
+		var connected = await client.PostAsync("/?handler=ConnectGitHub", JfriFactory.Form(form, ("GitHubToken", $" {token} ")));
+		Assert.Equal(HttpStatusCode.Redirect, connected.StatusCode);
+		Assert.Equal("/?handler=GitHub", connected.Headers.Location!.OriginalString);
+		using (var scope = factory.Services.CreateScope())
+		{
+			var stored = scope.ServiceProvider.GetRequiredService<JfriDb>().Connections.Single();
+			Assert.Equal("github", stored.Provider);
+			Assert.DoesNotContain(token, stored.EncryptedToken);
+		}
+
+		var picker = await client.GetStringAsync("/?handler=GitHub");
+		Assert.Contains("value=\"https://github.com/you/shop\"", picker);
+		Assert.Contains("you/shop</strong> (private)", picker);
+		// Archived repositories and ones already added aren't offered.
+		Assert.DoesNotContain("you/old", picker);
+		Assert.DoesNotContain("value=\"https://github.com/you/blog\"", picker);
+		Assert.DoesNotContain(token, picker);
+		var request = Assert.Single(github.Requests);
+		Assert.Equal($"Bearer {token}", request.Headers.Authorization!.ToString());
+		Assert.StartsWith("https://api.github.com/user/repos?", request.RequestUri!.ToString());
 	}
 
 	[Fact]

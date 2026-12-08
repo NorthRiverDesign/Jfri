@@ -61,6 +61,8 @@ nav a { text-decoration: none; }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 1rem; margin: 1rem 0; }
 .card.narrow { max-width: 440px; margin: 2rem auto; }
 .hero h1 { margin-top: 0; }
+.how { margin: .25rem 0 1rem; padding-left: 1.2rem; }
+.repos { max-height: 22rem; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius); padding: .5rem .75rem; margin: 0 0 .75rem; display: grid; gap: .4rem; }
 .muted { color: var(--muted); }
 .small { font-size: .88rem; }
 .flash { background: color-mix(in srgb, var(--ok) 12%, var(--card)); border: 1px solid var(--ok); padding: .6rem .8rem; border-radius: var(--radius); }
@@ -133,3 +135,17 @@ form.card > h2, form.card > p { margin: 0; }
 	dl.facts dt { margin-top: .4rem; }
 	.quotes { grid-template-columns: 1fr; }
 }
+
+/* Deployment checklist: ticked off as the log reaches each step. */
+.steps { list-style: none; padding: 0; margin: 0 0 .5rem; display: grid; gap: .45rem; }
+.steps li { display: flex; gap: .6rem; align-items: center; color: var(--muted); }
+.steps li::before { content: ""; flex: none; width: 1.15rem; height: 1.15rem; box-sizing: border-box; border-radius: 50%; border: 2px solid var(--line); display: grid; place-items: center; font-size: .7rem; font-weight: 700; line-height: 1; }
+.steps li.done, .steps li.active { color: var(--fg); }
+.steps li.done::before { content: "✓"; background: var(--ok); border-color: var(--ok); color: #fff; }
+.steps li.active { font-weight: 600; }
+.steps li.active::before { border-color: var(--warn); border-top-color: transparent; animation: spin 1s linear infinite; }
+.steps li.failed { color: var(--bad); font-weight: 600; }
+.steps li.failed::before { content: "✕"; background: var(--bad); border-color: var(--bad); color: #fff; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .steps li.active::before { animation: none; } }
+.quote.suggested { border-color: var(--accent); }

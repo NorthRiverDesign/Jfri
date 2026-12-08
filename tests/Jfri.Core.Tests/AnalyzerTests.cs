@@ -95,6 +95,15 @@ public sealed class AnalyzerTests
 	}
 
 	[Fact]
+	public void Plain_php_without_composer_outranks_its_html_pages()
+	{
+		var app = Fixtures.Analyze("php-plain").App!;
+		Assert.Equal((Stack.Php, "PHP", ""), (app.Stack, app.Framework, app.DocumentRoot));
+		Assert.Null(app.PackageManager);
+		Assert.Contains(app.Evidence, e => e.File == "index.php");
+	}
+
+	[Fact]
 	public void Static_site()
 	{
 		var app = Fixtures.Analyze("static-site").App!;

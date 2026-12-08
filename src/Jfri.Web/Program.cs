@@ -41,6 +41,7 @@ builder.Services.AddHttpClient("providers", c =>
 	c.DefaultRequestHeaders.UserAgent.ParseAdd("Jfri/0.1");
 });
 builder.Services.AddSingleton(sp => new PricingClient(sp.GetRequiredService<IHttpClientFactory>().CreateClient("providers")));
+builder.Services.AddSingleton(sp => new Jfri.Core.Sources.GitHubClient(sp.GetRequiredService<IHttpClientFactory>().CreateClient("providers")));
 builder.Services.AddSingleton<IEnumerable<IServerProvider>>(sp => ServerProviders.Create(sp.GetRequiredService<IHttpClientFactory>().CreateClient("providers")));
 
 builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)

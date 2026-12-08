@@ -87,7 +87,10 @@ public static class CiGenerator
 				yield return "- uses: shivammathur/setup-php@v2";
 				yield return "  with:";
 				yield return $"    php-version: \"{app.RuntimeVersion}\"";
-				yield return $"- run: composer install --no-interaction --prefer-dist{Indent(wd)}";
+				if (app.PackageManager == "composer")
+				{
+					yield return $"- run: composer install --no-interaction --prefer-dist{Indent(wd)}";
+				}
 				if (app.Framework == "Laravel")
 				{
 					yield return $"- run: cp -n .env.example .env && php artisan key:generate || true{Indent(wd)}";

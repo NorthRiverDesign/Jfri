@@ -20,6 +20,8 @@ public sealed class DetailsModel(JfriDb db, AppService apps, Vault vault, Deploy
 	public List<Deployment> Deployments { get; private set; } = [];
 	/// <summary>The server the app runs on, if it's deployed.</summary>
 	public Server? Server { get; private set; }
+	/// <summary>Servers Jfri already manages that this app could join (cheapest option: no new server).</summary>
+	public List<Server> AvailableServers { get; private set; } = [];
 	/// <summary>Names of the user's secret settings (values are never shown).</summary>
 	public List<string> SecretNames { get; private set; } = [];
 	public string WebhookUrl { get; private set; } = "";
@@ -52,7 +54,7 @@ public sealed class DetailsModel(JfriDb db, AppService apps, Vault vault, Deploy
 		return Page();
 	}
 
-	public async Task<IActionResult> OnPostOptionsAsync(int id, string? runtime, string? domain, string? acmeEmail, int? databaseStorageGb, bool providerBackups, string? extraEnvironment, CancellationToken ct)
+	public async Task<IActionResult> OnPostOptionsAsync(int id, string? runtime, int? nodes, string? domain, string? acmeEmail, int? databaseStorageGb, bool providerBackups, string? extraEnvironment, CancellationToken ct)
 	{
 		var app = await db.Apps.FirstOrDefaultAsync(a => a.Id == id, ct);
 		if (app is null)
@@ -60,7 +62,15 @@ public sealed class DetailsModel(JfriDb db, AppService apps, Vault vault, Deploy
 			return NotFound();
 		}
 		var options = AppService.Options(app);
-		options.Runtime = runtime == nameof(RuntimeKind.Compose) ? RuntimeKind.Compose : RuntimeKind.Kubernetes;
+		options.Nodes = nodes > 1 ? DeploymentPlan.ClusterNodes : 1;
+		// A cluster is Kubernetes.
+		options.Runtime = runtime == nameof(RuntimeKind.Compose) && options.Nodes == 1 ? RuntimeKind.Compose : RuntimeKind.Kubernetes;
+		if (options.Nodes != AppService.Options(app).Nodes && app.ServerId is not null)
+		{
+			Error = $"{app.Name} is deployed. Take it down before changing how many servers it runs on: its data stays with the servers it's on.";
+			await LoadAsync(id, ct);
+			return Page();
+		}
 		domain = domain?.Trim().ToLowerInvariant();
 		if (!string.IsNullOrEmpty(domain) && (Uri.CheckHostName(domain) != UriHostNameType.Dns || !domain.Contains('.')))
 		{
@@ -224,6 +234,16 @@ public sealed class DetailsModel(JfriDb db, AppService apps, Vault vault, Deploy
 			Quotes = await apps.EstimateAsync(Plan, ct);
 		}
 		Server = app.ServerId is null ? null : await db.Servers.AsNoTracking().FirstOrDefaultAsync(s => s.Id == app.ServerId, ct);
+		if (Server is null && Plan is not null)
+		{
+			foreach (var server in await db.Servers.AsNoTracking().Where(s => s.Status == ServerStatus.Ready && s.Host != "" && s.Runtime != null && s.PrimaryServerId == null).OrderBy(s => s.Name).ToListAsync(ct))
+			{
+				if (await ServerPlacement.ProblemAsync(db, app, Plan, server, ct) is null)
+				{
+					AvailableServers.Add(server);
+				}
+			}
+		}
 		Deployments = await db.Deployments.AsNoTracking().Where(d => d.AppId == id).OrderByDescending(d => d.Id).Take(10).ToListAsync(ct);
 		WebhookUrl = $"{Request.Scheme}://{Request.Host}/hooks/apps/{id}/deploy";
 		WebhookSecret = apps.WebhookSecret(app);

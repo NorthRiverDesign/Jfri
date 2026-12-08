@@ -9,8 +9,11 @@ namespace Jfri.Core.Providers;
 
 public sealed record CreateServerRequest(string Name, string Region, string Size, string PublicKey, bool Backups);
 
-/// <summary>A server as reported by the provider. <see cref="Ipv4"/> is null until assigned.</summary>
-public sealed record ProvisionedServer(string Id, string? Ipv4, bool Running);
+/// <summary>
+/// A server as reported by the provider. <see cref="Ipv4"/> is null until assigned. <see cref="Warning"/>
+/// reports an optional step that failed after the server was created (it exists and is billed either way).
+/// </summary>
+public sealed record ProvisionedServer(string Id, string? Ipv4, bool Running, string? Warning = null);
 
 /// <summary>Creates and inspects servers through a hosting provider's API. All servers run Ubuntu 24.04 LTS.</summary>
 public interface IServerProvider
@@ -19,6 +22,20 @@ public interface IServerProvider
 	Task<ProvisionedServer> CreateAsync(string token, CreateServerRequest request, CancellationToken ct);
 	Task<ProvisionedServer> GetAsync(string token, string id, CancellationToken ct);
 	Task DeleteAsync(string token, string id, CancellationToken ct);
+}
+
+/// <summary>A provider load balancer: <see cref="Ipv4"/> is null until assigned.</summary>
+public sealed record ProvisionedLoadBalancer(string Id, string? Ipv4, bool Ready);
+
+/// <summary>
+/// Providers whose load balancer can front a cluster: TCP on 80 and 443 to every server (TLS ends at
+/// the servers, which hold the certificates), health-checked so a failed server stops getting traffic.
+/// </summary>
+public interface ILoadBalancerProvider
+{
+	Task<ProvisionedLoadBalancer> CreateLoadBalancerAsync(string token, string name, string region, IReadOnlyList<string> serverIds, CancellationToken ct);
+	Task<ProvisionedLoadBalancer> GetLoadBalancerAsync(string token, string id, CancellationToken ct);
+	Task DeleteLoadBalancerAsync(string token, string id, CancellationToken ct);
 }
 
 public sealed class ProviderApiException(string message) : Exception(message);
@@ -71,7 +88,7 @@ public abstract class JsonProviderBase(HttpClient http) : IServerProvider
 }
 
 /// <summary>Hetzner Cloud (api.hetzner.cloud/v1).</summary>
-public sealed class HetznerProvider(HttpClient http) : JsonProviderBase(http)
+public sealed class HetznerProvider(HttpClient http) : JsonProviderBase(http), ILoadBalancerProvider
 {
 	public override ProviderInfo Info => ProviderCatalog.Hetzner;
 	protected override string BaseUrl => "https://api.hetzner.cloud/v1";
@@ -93,7 +110,15 @@ public sealed class HetznerProvider(HttpClient http) : JsonProviderBase(http)
 		var server = Parse(created!["server"]!);
 		if (request.Backups)
 		{
-			await SendAsync(HttpMethod.Post, $"/servers/{server.Id}/actions/enable_backup", token, new { }, ct);
+			// The server exists now: a failure here must not lose track of it.
+			try
+			{
+				await SendAsync(HttpMethod.Post, $"/servers/{server.Id}/actions/enable_backup", token, new { }, ct);
+			}
+			catch (Exception ex) when (ex is ProviderApiException or HttpRequestException)
+			{
+				return server with { Warning = $"Hetzner backups couldn't be turned on ({ex.Message}). Turn them on in the Hetzner console." };
+			}
 		}
 		return server;
 	}
@@ -108,10 +133,46 @@ public sealed class HetznerProvider(HttpClient http) : JsonProviderBase(http)
 		server["id"]!.ToString(),
 		server["public_net"]?["ipv4"]?["ip"]?.GetValue<string>(),
 		server["status"]?.GetValue<string>() == "running");
+
+	public async Task<ProvisionedLoadBalancer> CreateLoadBalancerAsync(string token, string name, string region, IReadOnlyList<string> serverIds, CancellationToken ct)
+	{
+		object Service(int port) => new
+		{
+			protocol = "tcp",
+			listen_port = port,
+			destination_port = port,
+			proxyprotocol = false,
+			health_check = new { protocol = "tcp", port, interval = 10, timeout = 5, retries = 3 },
+		};
+		var created = await SendAsync(HttpMethod.Post, "/load_balancers", token, new
+		{
+			name,
+			load_balancer_type = "lb11",
+			location = region,
+			algorithm = new { type = "round_robin" },
+			public_interface = true,
+			services = new[] { Service(80), Service(443) },
+			targets = serverIds.Select(id => new { type = "server", server = new { id = long.Parse(id, System.Globalization.CultureInfo.InvariantCulture) } }).ToArray(),
+			labels = new { managed_by = "jfri" },
+		}, ct);
+		return ParseLoadBalancer(created!["load_balancer"]!);
+	}
+
+	public async Task<ProvisionedLoadBalancer> GetLoadBalancerAsync(string token, string id, CancellationToken ct) =>
+		ParseLoadBalancer((await SendAsync(HttpMethod.Get, $"/load_balancers/{Uri.EscapeDataString(id)}", token, null, ct))!["load_balancer"]!);
+
+	public Task DeleteLoadBalancerAsync(string token, string id, CancellationToken ct) =>
+		SendAsync(HttpMethod.Delete, $"/load_balancers/{Uri.EscapeDataString(id)}", token, null, ct);
+
+	static ProvisionedLoadBalancer ParseLoadBalancer(JsonNode lb)
+	{
+		var ip = lb["public_net"]?["ipv4"]?["ip"]?.GetValue<string>();
+		return new(lb["id"]!.ToString(), ip, ip is not null);
+	}
 }
 
 /// <summary>DigitalOcean (api.digitalocean.com/v2).</summary>
-public sealed class DigitalOceanProvider(HttpClient http) : JsonProviderBase(http)
+public sealed class DigitalOceanProvider(HttpClient http) : JsonProviderBase(http), ILoadBalancerProvider
 {
 	public override ProviderInfo Info => ProviderCatalog.DigitalOcean;
 	protected override string BaseUrl => "https://api.digitalocean.com/v2";
@@ -146,6 +207,34 @@ public sealed class DigitalOceanProvider(HttpClient http) : JsonProviderBase(htt
 		var ip = droplet["networks"]?["v4"]?.AsArray()
 			.FirstOrDefault(n => n?["type"]?.GetValue<string>() == "public")?["ip_address"]?.GetValue<string>();
 		return new(droplet["id"]!.ToString(), ip, droplet["status"]?.GetValue<string>() == "active");
+	}
+
+	public async Task<ProvisionedLoadBalancer> CreateLoadBalancerAsync(string token, string name, string region, IReadOnlyList<string> serverIds, CancellationToken ct)
+	{
+		object Rule(int port) => new { entry_protocol = "tcp", entry_port = port, target_protocol = "tcp", target_port = port };
+		var created = await SendAsync(HttpMethod.Post, "/load_balancers", token, new
+		{
+			name,
+			region,
+			size_unit = 1,
+			forwarding_rules = new[] { Rule(80), Rule(443) },
+			health_check = new { protocol = "tcp", port = 80, check_interval_seconds = 10, response_timeout_seconds = 5, healthy_threshold = 3, unhealthy_threshold = 3 },
+			droplet_ids = serverIds.Select(id => long.Parse(id, System.Globalization.CultureInfo.InvariantCulture)).ToArray(),
+		}, ct);
+		return ParseLoadBalancer(created!["load_balancer"]!);
+	}
+
+	public async Task<ProvisionedLoadBalancer> GetLoadBalancerAsync(string token, string id, CancellationToken ct) =>
+		ParseLoadBalancer((await SendAsync(HttpMethod.Get, $"/load_balancers/{Uri.EscapeDataString(id)}", token, null, ct))!["load_balancer"]!);
+
+	public Task DeleteLoadBalancerAsync(string token, string id, CancellationToken ct) =>
+		SendAsync(HttpMethod.Delete, $"/load_balancers/{Uri.EscapeDataString(id)}", token, null, ct);
+
+	static ProvisionedLoadBalancer ParseLoadBalancer(JsonNode lb)
+	{
+		var ip = lb["ip"]?.GetValue<string>();
+		ip = string.IsNullOrEmpty(ip) ? null : ip;
+		return new(lb["id"]!.ToString(), ip, ip is not null && lb["status"]?.GetValue<string>() == "active");
 	}
 }
 

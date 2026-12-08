@@ -13,11 +13,11 @@ public static class ProviderCatalog
 
 	public static readonly ProviderInfo Hetzner = new("hetzner", "Hetzner Cloud", "nbg1",
 		[new("nbg1", "Nuremberg"), new("fsn1", "Falkenstein"), new("hel1", "Helsinki"), new("sin", "Singapore")],
-		"https://console.hetzner.cloud/ → your project → Security → API tokens (Read & Write)", PublicPricing: false);
+		"https://console.hetzner.cloud/ → your project → Security → API tokens (Read & Write)", PublicPricing: false, LoadBalancerMonthly: 7.49m);
 
 	public static readonly ProviderInfo DigitalOcean = new("digitalocean", "DigitalOcean", "nyc3",
 		[new("nyc3", "New York"), new("sfo3", "San Francisco"), new("tor1", "Toronto"), new("ams3", "Amsterdam"), new("fra1", "Frankfurt"), new("lon1", "London"), new("sgp1", "Singapore"), new("syd1", "Sydney"), new("blr1", "Bangalore")],
-		"https://cloud.digitalocean.com/account/api/tokens (scopes: droplet, ssh_key, sizes read)", PublicPricing: false);
+		"https://cloud.digitalocean.com/account/api/tokens (scopes: droplet, ssh_key, load_balancer, sizes read)", PublicPricing: false, LoadBalancerMonthly: 12m);
 
 	public static readonly ProviderInfo Vultr = new("vultr", "Vultr", "ewr",
 		[new("ewr", "New Jersey"), new("ord", "Chicago"), new("dfw", "Dallas"), new("lax", "Los Angeles"), new("sea", "Seattle"), new("ams", "Amsterdam"), new("fra", "Frankfurt"), new("lhr", "London"), new("sgp", "Singapore"), new("nrt", "Tokyo"), new("syd", "Sydney")],

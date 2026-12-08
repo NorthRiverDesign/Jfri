@@ -205,6 +205,9 @@ namespace Jfri.Web.Data.Migrations
                     b.Property<DateTime>("CreatedAt")
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("EncryptedClusterToken")
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("EncryptedPrivateKey")
                         .IsRequired()
                         .HasColumnType("TEXT");
@@ -216,11 +219,23 @@ namespace Jfri.Web.Data.Migrations
                     b.Property<string>("KnownHosts")
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("LoadBalancerId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("LoadBalancerIp")
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("Name")
                         .IsRequired()
                         .HasColumnType("TEXT");
 
+                    b.Property<int>("Nodes")
+                        .HasColumnType("INTEGER");
+
                     b.Property<int>("Port")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("PrimaryServerId")
                         .HasColumnType("INTEGER");
 
                     b.Property<string>("Provider")

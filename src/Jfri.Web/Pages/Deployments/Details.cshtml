@@ -27,7 +27,19 @@
 		<button type="submit">Roll back to this build</button>
 	</form>
 }
-<pre id="log" class="log" data-deployment="@Model.Deployment.Id" data-done="@(Model.Deployment.Status is DeploymentStatus.Succeeded or DeploymentStatus.Failed ? "true" : "false")">Loading log…</pre>
+<section class="card">
+	<ol id="steps" class="steps">
+		@foreach (var step in Model.Steps)
+		{
+			<li data-match="@string.Join("|", step.Matches)">@step.Label</li>
+		}
+	</ol>
+	<p id="now" class="small muted">@(Model.Deployment.Status == DeploymentStatus.Queued ? Model.Ahead > 0 ? $"Waiting for {Model.Ahead} earlier run{(Model.Ahead == 1 ? "" : "s")} to finish: Jfri runs one at a time." : "Starting…" : "")</p>
+</section>
+<details id="log-box">
+	<summary>Full log</summary>
+	<pre id="log" class="log" data-deployment="@Model.Deployment.Id" data-done="@(Model.Deployment.Status is DeploymentStatus.Succeeded or DeploymentStatus.Failed ? "true" : "false")">Loading log…</pre>
+</details>
 @section Scripts {
 	<script src="~/js/deployment.js" asp-append-version="true"></script>
 }

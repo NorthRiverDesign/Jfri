@@ -19,4 +19,18 @@ jobs:
       - run: dotnet restore Jfri.slnx
       - run: dotnet build Jfri.slnx --no-restore -c Release
       - run: dotnet test Jfri.slnx --no-build -c Release
+      # Every fixture's generated Kubernetes manifests must match the API schemas (strict: no unknown fields).
+      - name: Validate generated Kubernetes manifests
+        run: |
+          curl -sSfL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz | tar -xz -C /tmp kubeconform
+          for dir in tests/Jfri.Core.Tests/Fixtures/*/; do
+            name=$(basename "$dir")
+            if [ "$name" = unknown ]; then continue; fi
+            dotnet run --no-build -c Release --project src/Jfri.Cli -- plan "$dir" --out "/tmp/manifests/$name" >/dev/null
+            dotnet run --no-build -c Release --project src/Jfri.Cli -- plan "$dir" --nodes 3 --out "/tmp/manifests/$name-cluster" >/dev/null
+          done
+          /tmp/kubeconform -strict -summary -kubernetes-version 1.33.0 \
+            -schema-location default \
+            -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+            /tmp/manifests/*/k8s/*.yaml
       - run: docker build -t jfri:ci .

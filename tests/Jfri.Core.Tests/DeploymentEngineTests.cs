@@ -55,6 +55,31 @@ public sealed class DeploymentEngineTests
 		Assert.Contains(secrets["DB_PASSWORD"], host.Files["/opt/jfri/apps/laravel-mysql/k8s/10-secrets.yaml"].Content);
 	}
 
+	/// <summary>Index of the checklist step each "==> " line starts (-1: none).</summary>
+	static List<int> StepsReached(IEnumerable<string> log, IReadOnlyList<DeploymentStep> steps) =>
+		log.Where(l => l.StartsWith("==> ", StringComparison.Ordinal))
+			.Select(l => steps.ToList().FindIndex(s => s.Matches.Any(m => l[4..].StartsWith(m, StringComparison.Ordinal))))
+			.ToList();
+
+	[Fact]
+	public async Task Every_engine_step_ticks_off_the_deployment_checklist()
+	{
+		var plan = Fixtures.Plan("laravel-mysql");
+		var secrets = SecretGenerator.Fill(plan.Secrets, null);
+		var deploy = new List<string>();
+		var rollback = new List<string>();
+		var teardown = new List<string>();
+
+		await new DeploymentEngine().DeployAsync(Request(plan, secrets), new FakeRemoteHost(), deploy.Add, CancellationToken.None);
+		await new DeploymentEngine().RollbackAsync(new DeploymentRequest { Plan = plan, Revision = "old", Secrets = secrets, Host = "shop.example.com" }, new FakeRemoteHost(), rollback.Add, CancellationToken.None);
+		await new DeploymentEngine().TeardownAsync("shop", new FakeRemoteHost(), teardown.Add, CancellationToken.None);
+
+		// The worker logs the steps before these (fetching, creating or connecting to the server).
+		Assert.Equal([2, 3, 4, 5, 6], StepsReached(deploy, DeploymentSteps.Deploy("DigitalOcean", "Kubernetes")));
+		Assert.Equal([1, 2, 3, 4], StepsReached(rollback, DeploymentSteps.Rollback));
+		Assert.Equal([1], StepsReached(teardown, DeploymentSteps.Teardown));
+	}
+
 	[Fact]
 	public async Task Compose_runtime_uploads_compose_files_and_uses_an_existing_dockerfile()
 	{
